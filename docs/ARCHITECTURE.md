@@ -76,7 +76,9 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
 
 ## Mikser
 
-- Ścieżka: wzmocnienie wejściowe, faza, korektor (10 pasm graficznych - oktawy ISO 31 Hz-16 kHz,
+- Ścieżka: wzmocnienie wejściowe, faza, bramka szumów z ustawianym progiem (konieczna:
+  wycisza szum i przesłuchy mikrofonu między frazami; tylko w miksie i odsłuchach, nagranie
+  zostaje suche), korektor (10 pasm graficznych - oktawy ISO 31 Hz-16 kHz,
   oraz 4 pasma parametryczne z filtrem górno- i dolnoprzepustowym), wstawki efektów,
   suwak, panorama, mute/solo, wskaźniki. Wysyłki pre/post na szyny efektów i do odsłuchów.
 - Szyny efektów (pogłos, delay) i miks główny z korektorem i limiterem.
@@ -157,9 +159,12 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
      muzyk” w konsoli recordera, ustawienia miksów odsłuchowych w sesji.
      ✅ Oba okna sprawdzone w pętli lokalnej: przyciszenia z mostka trafiają do recordera,
      a ten pokazuje nazwy i własne ścieżki węzła. Wysyłki zmienione przez realizatora
-     zapisują się w `session.json` (`monitors`, tylko różnice względem domyślnych). Nazwa węzła domyślnie z nazwy komputera; bez ekranu
-     `--no-gui` (dawny wydruk w terminalu).
+     zapisują się w `session.json` (`monitors`, tylko różnice względem domyślnych). Nazwa
+     węzła domyślnie z nazwy komputera; bez ekranu `--no-gui` (dawny wydruk w terminalu).
 5. Biblioteka efektów (od razu dostępna w looperze).
+   - 5a. Bramka szumów na każdej ścieżce (konieczna): `dsp::Gate` po wzmocnieniu
+     wejściowym, przed korektorem; w pasku włącznik i próg w dB, wskaźnik otwarcia bramki;
+     ustawienia w sesji. Nagranie pozostaje suche.
 6. Integracja z looperem (tempo i transport z recordera, pętle na osobnych ścieżkach).
 7. Magnetofon w pełni: bezstratne uzupełnianie nagrań (NACK), odtwarzanie i dogrywanie,
    punch-in, eksport.
