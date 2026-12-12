@@ -93,13 +93,14 @@ pub struct Clip {
     pub segments: Vec<Segment>,
 }
 
-/// Part of a recording: file `path`, whose first frame lies at `start` on the timeline,
-/// plays in `from..to` (timeline frames; `to` = `u64::MAX`: to its end). Edges that meet
+/// Part of a recording: file `path`, whose first frame lies at `start` on the timeline
+/// (before 0 when only a later part of it is used), plays in `from..to` (timeline
+/// frames; `to` = `u64::MAX`: to its end). Edges that meet
 /// another segment are crossfaded over [`CROSSFADE`] frames, using the file around them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Segment {
     pub path: PathBuf,
-    pub start: u64,
+    pub start: i64,
     pub from: u64,
     pub to: u64,
 }
@@ -110,7 +111,7 @@ impl Clip {
         Clip {
             segments: vec![Segment {
                 path,
-                start,
+                start: start as i64,
                 from: 0,
                 to: u64::MAX,
             }],
@@ -118,7 +119,7 @@ impl Clip {
     }
 
     /// Lays file `path` (starting at `start`) over this clip in `from..to`: a punch-in.
-    pub fn overlay(&mut self, path: PathBuf, start: u64, from: u64, to: u64) {
+    pub fn overlay(&mut self, path: PathBuf, start: i64, from: u64, to: u64) {
         if from >= to {
             return;
         }

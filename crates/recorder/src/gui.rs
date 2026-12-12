@@ -391,7 +391,7 @@ impl Gui<'_> {
                     for &track in &tracks {
                         let r = Region {
                             take: number,
-                            offset: start,
+                            offset: start as i64,
                             trim,
                             source: None,
                         };

@@ -59,8 +59,9 @@ pub struct Punch {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Region {
     pub take: u32,
-    /// Timeline position of the recording's first frame.
-    pub offset: u64,
+    /// Timeline position of the recording's first frame (before 0 when only a later
+    /// part of it is used and moved early).
+    pub offset: i64,
     /// The part that plays, frames of the recording (`None`: all of it; a punch-in).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trim: Option<(u64, u64)>,
@@ -247,7 +248,7 @@ impl Session {
                         .into_iter()
                         .map(|t| Region {
                             take: t.number,
-                            offset: t.start,
+                            offset: t.start as i64,
                             trim: t.punch.as_ref().map(|p| {
                                 (p.from.saturating_sub(t.start), p.to.saturating_sub(t.start))
                             }),
@@ -317,7 +318,8 @@ impl Session {
     /// Where a block plays on the timeline: `from..to`, frames.
     pub fn span(&self, r: &Region, sample_rate: u32) -> (u64, u64) {
         let (a, b) = r.trim.unwrap_or((0, self.take_frames(r.take, sample_rate)));
-        (r.offset + a, r.offset + b)
+        let at = |f: u64| (r.offset + f as i64).max(0) as u64;
+        (at(a), at(b))
     }
 
     /// Puts a new recording on top of a track's timeline.
@@ -332,7 +334,7 @@ impl Session {
         let (a, b) = self.span(r, sample_rate);
         let (a, b) = (a.max(lo), b.min(hi));
         (a < b).then(|| Region {
-            trim: Some((a - r.offset, b - r.offset)),
+            trim: Some(((a as i64 - r.offset) as u64, (b as i64 - r.offset) as u64)),
             ..*r
         })
     }
@@ -421,8 +423,8 @@ impl Session {
     /// (`None` if nothing would be left).
     pub fn with_edges(&self, r: &Region, from: u64, to: u64, sample_rate: u32) -> Option<Region> {
         let len = self.take_frames(r.take, sample_rate);
-        let a = from.saturating_sub(r.offset).min(len);
-        let b = to.saturating_sub(r.offset).min(len);
+        let a = ((from as i64 - r.offset).max(0) as u64).min(len);
+        let b = ((to as i64 - r.offset).max(0) as u64).min(len);
         (a < b).then_some(Region {
             trim: Some((a, b)),
             ..*r
@@ -468,7 +470,8 @@ impl Session {
             if k >= TRACKS {
                 continue;
             }
-            r.offset = (r.offset as i64 + at as i64 - first as i64).max(0) as u64;
+            // Its start moves from `first` or later to `at` or later: never before 0.
+            r.offset += at as i64 - first as i64;
             if r.source == Some(k + 1) {
                 r.source = None;
             }
@@ -478,6 +481,23 @@ impl Session {
         placed
     }
 
+    /// Moves blocks (`(track, index)`) by `frames`; they keep their distance, and what
+    /// shows of them stays at or after the timeline's start.
+    pub fn move_blocks(&mut self, blocks: &[(usize, usize)], frames: i64, sample_rate: u32) {
+        let lowest = blocks
+            .iter()
+            .filter_map(|&(k, i)| self.lanes.get(k)?.get(i))
+            .map(|r| self.span(r, sample_rate).0)
+            .min()
+            .unwrap_or(0);
+        let shift = frames.max(-(lowest as i64));
+        for &(k, i) in blocks {
+            if let Some(r) = self.lanes.get_mut(k).and_then(|l| l.get_mut(i)) {
+                r.offset += shift;
+            }
+        }
+    }
+
     /// Repeats a block right after itself; returns where the copy lies.
     pub fn duplicate(&mut self, track: usize, index: usize, sample_rate: u32) -> Option<usize> {
         let r = *self.lanes.get(track)?.get(index)?;
@@ -485,7 +505,7 @@ impl Session {
         self.add_region(
             track,
             Region {
-                offset: r.offset + (to - from),
+                offset: r.offset + (to - from) as i64,
                 ..r
             },
         );
@@ -499,7 +519,7 @@ impl Session {
             .map(|track| {
                 // Pieces of one recording that follow each other (a split block) play as
                 // one, without a crossfade.
-                let mut pieces: Vec<(u32, usize, u64, u64, u64)> = Vec::new();
+                let mut pieces: Vec<(u32, usize, i64, u64, u64)> = Vec::new();
                 for r in self.lanes.get(track).into_iter().flatten() {
                     if r.take > playable {
                         continue;
@@ -1027,6 +1047,46 @@ mod tests {
         // Splitting at a point splits every block there.
         s.split_at(0..=1, 35_000, sr);
         assert_eq!(spans(&s, 1)[1..], [(30_000, 35_000), (35_000, 40_000)]);
+    }
+
+    #[test]
+    fn a_block_with_its_start_cut_off_moves_to_the_timelines_start() {
+        let sr = 48_000;
+        let mut s = Session {
+            takes: vec![Take {
+                number: 1,
+                seconds: 1.0,
+                tracks: vec![1],
+                start: 0,
+                punch: None,
+            }],
+            ..Session::default()
+        };
+        s.add_region(
+            0,
+            Region {
+                take: 1,
+                ..Region::default()
+            },
+        );
+        // Select the beginning, split there and delete it.
+        s.split_at(0..=0, 20_000, sr);
+        s.lanes[0].remove(0);
+        assert_eq!(s.span(&s.lanes[0][0], sr), (20_000, 48_000));
+        // The rest moves earlier, as far as the timeline's start.
+        s.move_blocks(&[(0, 0)], -15_000, sr);
+        assert_eq!(s.span(&s.lanes[0][0], sr), (5000, 33_000));
+        s.move_blocks(&[(0, 0)], -1_000_000, sr);
+        assert_eq!(s.span(&s.lanes[0][0], sr), (0, 28_000));
+        assert_eq!(s.lanes[0][0].offset, -20_000);
+        // The engine plays the file from its frame 20000 at the timeline's start.
+        let c = s.engine_clips(Path::new("/s"), 1, sr);
+        let seg = &c[0].as_ref().unwrap().segments[0];
+        assert_eq!((seg.start, seg.from, seg.to), (-20_000, 0, 28_000));
+        // It survives saving.
+        let json = serde_json::to_string(&s).unwrap();
+        let again: Session = serde_json::from_str(&json).unwrap();
+        assert_eq!(again.lanes[0][0].offset, -20_000);
     }
 
     #[test]
