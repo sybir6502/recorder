@@ -1,6 +1,7 @@
 //! A session: a directory with `session.json` (what goes to which track, the takes) and
 //! the takes' WAV files.
 
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -326,6 +327,108 @@ impl Session {
         }
     }
 
+    /// The part of a block inside `lo..hi` of the timeline, if any.
+    pub fn part(&self, r: &Region, lo: u64, hi: u64, sample_rate: u32) -> Option<Region> {
+        let (a, b) = self.span(r, sample_rate);
+        let (a, b) = (a.max(lo), b.min(hi));
+        (a < b).then(|| Region {
+            trim: Some((a - r.offset, b - r.offset)),
+            ..*r
+        })
+    }
+
+    /// Splits a block in two at timeline frame `at` (inside it). `false` if outside.
+    pub fn split_block(&mut self, track: usize, index: usize, at: u64, sample_rate: u32) -> bool {
+        let Some(r) = self.lanes.get(track).and_then(|l| l.get(index)).copied() else {
+            return false;
+        };
+        let (a, b) = self.span(&r, sample_rate);
+        let (Some(left), Some(right)) = (
+            self.part(&r, a, at, sample_rate),
+            self.part(&r, at, b, sample_rate),
+        ) else {
+            return false;
+        };
+        self.lanes[track][index] = left;
+        self.lanes[track].insert(index + 1, right);
+        true
+    }
+
+    /// Splits every block of `tracks` that `at` falls inside.
+    pub fn split_at(&mut self, tracks: RangeInclusive<usize>, at: u64, sample_rate: u32) {
+        for k in tracks.filter(|&k| k < TRACKS) {
+            let mut i = 0;
+            while i < self.lanes[k].len() {
+                if self.split_block(k, i, at, sample_rate) {
+                    i += 1;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    /// Removes `lo..hi` from the blocks of `tracks` (what lies around it stays).
+    pub fn cut(&mut self, tracks: RangeInclusive<usize>, lo: u64, hi: u64, sample_rate: u32) {
+        for k in tracks.filter(|&k| k < TRACKS) {
+            let lane = std::mem::take(&mut self.lanes[k]);
+            for r in lane {
+                let (a, b) = self.span(&r, sample_rate);
+                if b <= lo || a >= hi {
+                    self.lanes[k].push(r);
+                    continue;
+                }
+                let parts = [
+                    self.part(&r, a, lo, sample_rate),
+                    self.part(&r, hi, b, sample_rate),
+                ];
+                self.lanes[k].extend(parts.into_iter().flatten());
+            }
+        }
+    }
+
+    /// Keeps only `lo..hi` of the blocks of `tracks`.
+    pub fn crop(&mut self, tracks: RangeInclusive<usize>, lo: u64, hi: u64, sample_rate: u32) {
+        for k in tracks.filter(|&k| k < TRACKS) {
+            let lane = std::mem::take(&mut self.lanes[k]);
+            self.lanes[k] = lane
+                .iter()
+                .filter_map(|r| self.part(r, lo, hi, sample_rate))
+                .collect();
+        }
+    }
+
+    /// Copies `lo..hi` of the blocks of `tracks` for [`Session::paste`].
+    pub fn copy_range(
+        &self,
+        tracks: RangeInclusive<usize>,
+        lo: u64,
+        hi: u64,
+        sample_rate: u32,
+    ) -> Vec<(usize, Region)> {
+        let mut out = Vec::new();
+        for k in tracks.filter(|&k| k < TRACKS) {
+            for r in &self.lanes[k] {
+                if let Some(mut p) = self.part(r, lo, hi, sample_rate) {
+                    p.source = Some(r.file_track(k) + 1);
+                    out.push((k, p));
+                }
+            }
+        }
+        out
+    }
+
+    /// A block with its edges moved to timeline frames `from..to`, within its recording
+    /// (`None` if nothing would be left).
+    pub fn with_edges(&self, r: &Region, from: u64, to: u64, sample_rate: u32) -> Option<Region> {
+        let len = self.take_frames(r.take, sample_rate);
+        let a = from.saturating_sub(r.offset).min(len);
+        let b = to.saturating_sub(r.offset).min(len);
+        (a < b).then_some(Region {
+            trim: Some((a, b)),
+            ..*r
+        })
+    }
+
     /// Copies blocks (`(track, index)`) for [`Session::paste`].
     pub fn copy_blocks(&self, blocks: &[(usize, usize)]) -> Vec<(usize, Region)> {
         blocks
@@ -394,15 +497,26 @@ impl Session {
     pub fn engine_clips(&self, dir: &Path, playable: u32, sample_rate: u32) -> Vec<Option<Clip>> {
         (0..TRACKS)
             .map(|track| {
-                let mut clip = Clip::default();
+                // Pieces of one recording that follow each other (a split block) play as
+                // one, without a crossfade.
+                let mut pieces: Vec<(u32, usize, u64, u64, u64)> = Vec::new();
                 for r in self.lanes.get(track).into_iter().flatten() {
                     if r.take > playable {
                         continue;
                     }
-                    let file = engine::take_dir(dir, r.take);
-                    let path = engine::track_file(&file, r.file_track(track));
                     let (from, to) = self.span(r, sample_rate);
-                    clip.overlay(path, r.offset, from, to);
+                    let file = r.file_track(track);
+                    match pieces.last_mut() {
+                        Some(p) if (p.0, p.1, p.2, p.4) == (r.take, file, r.offset, from) => {
+                            p.4 = to;
+                        }
+                        _ => pieces.push((r.take, file, r.offset, from, to)),
+                    }
+                }
+                let mut clip = Clip::default();
+                for (take, file, offset, from, to) in pieces {
+                    let path = engine::track_file(&engine::take_dir(dir, take), file);
+                    clip.overlay(path, offset, from, to);
                 }
                 (!clip.segments.is_empty()).then_some(clip)
             })
@@ -859,6 +973,60 @@ mod tests {
         // It survives saving (the source is kept) and checking.
         s.complete_lanes();
         assert_eq!(s.lanes[4].len(), 1);
+    }
+
+    #[test]
+    fn blocks_are_split_cut_cropped_and_trimmed() {
+        let sr = 48_000;
+        let mut s = Session {
+            takes: vec![Take {
+                number: 1,
+                seconds: 1.0,
+                tracks: vec![1, 2],
+                start: 0,
+                punch: None,
+            }],
+            ..Session::default()
+        };
+        let block = Region {
+            take: 1,
+            offset: 1000,
+            ..Region::default()
+        };
+        s.add_region(0, block);
+        s.add_region(1, block);
+        let spans =
+            |s: &Session, k: usize| s.lanes[k].iter().map(|r| s.span(r, sr)).collect::<Vec<_>>();
+        // A split block plays as before: one piece for the engine.
+        assert!(s.split_block(0, 0, 10_000, sr));
+        assert!(!s.split_block(0, 0, 20_000, sr));
+        assert_eq!(spans(&s, 0), [(1000, 10_000), (10_000, 49_000)]);
+        let c = s.engine_clips(Path::new("/s"), 1, sr);
+        let segs = &c[0].as_ref().unwrap().segments;
+        assert_eq!(segs.len(), 1);
+        assert_eq!((segs[0].from, segs[0].to), (1000, 49_000));
+        // Cutting a range out of both tracks leaves what is around it.
+        s.cut(0..=1, 20_000, 30_000, sr);
+        assert_eq!(
+            spans(&s, 0),
+            [(1000, 10_000), (10_000, 20_000), (30_000, 49_000)]
+        );
+        assert_eq!(spans(&s, 1), [(1000, 20_000), (30_000, 49_000)]);
+        // Copying a range takes the parts inside it.
+        let parts = s.copy_range(1..=1, 15_000, 35_000, sr);
+        let got: Vec<_> = parts.iter().map(|(k, r)| (*k, s.span(r, sr))).collect();
+        assert_eq!(got, [(1, (15_000, 20_000)), (1, (30_000, 35_000))]);
+        // Cropping keeps only the range; the rows outside are left alone.
+        s.crop(1..=1, 5000, 40_000, sr);
+        assert_eq!(spans(&s, 1), [(5000, 20_000), (30_000, 40_000)]);
+        assert_eq!(s.lanes[0].len(), 3);
+        // Dragging the edges trims, but not past the recording.
+        let r = s.with_edges(&s.lanes[1][0], 0, 25_000, sr).unwrap();
+        assert_eq!(s.span(&r, sr), (1000, 25_000));
+        assert!(s.with_edges(&r, 60_000, 70_000, sr).is_none());
+        // Splitting at a point splits every block there.
+        s.split_at(0..=1, 35_000, sr);
+        assert_eq!(spans(&s, 1)[1..], [(30_000, 35_000), (35_000, 40_000)]);
     }
 
     #[test]
