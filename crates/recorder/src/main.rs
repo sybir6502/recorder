@@ -54,7 +54,6 @@ struct NetSource {
     incoming: rtrb::Consumer<AudioChunk>,
     receiver: Receiver,
     bufs: Vec<Vec<f32>>,
-    stats: Arc<Stats>,
     /// Engine input slots of the stream's channels.
     slots: Vec<usize>,
     /// Sender of the monitor mix; none past `engine::MONITORS` ports.
@@ -63,10 +62,15 @@ struct NetSource {
     running: bool,
 }
 
-/// What the UI shows about a network input.
-pub struct NetView {
+/// The UI's end of a network input: its counters, who streams to it, and the control
+/// messages it sends.
+pub struct NetLink {
     pub port: u16,
     pub stats: Arc<Stats>,
+    pub peer: Arc<Peer>,
+    /// For control messages to the peer.
+    pub socket: UdpSocket,
+    pub messages: rtrb::Consumer<netaudio::Control>,
 }
 
 fn main() -> Result<()> {
@@ -100,6 +104,7 @@ fn main() -> Result<()> {
     let mut threads = Vec::new();
     let mut rt_error = None;
     let mut sources = Vec::new();
+    let mut links = Vec::new();
     for (index, n) in session.network.iter().enumerate() {
         let addr = SocketAddr::from(([0, 0, 0, 0], n.port));
         let socket = UdpSocket::bind(addr).with_context(|| format!("port {}", n.port))?;
@@ -129,9 +134,18 @@ fn main() -> Result<()> {
         } else {
             None
         };
+        let (mp, messages) = rtrb::RingBuffer::new(16);
+        links.push(NetLink {
+            port: n.port,
+            stats: stats.clone(),
+            peer: peer.clone(),
+            socket: socket.try_clone()?,
+            messages,
+        });
         let (incoming, worker) = netaudio::receiver_link(socket, None, stats.clone());
         let (handle, rt) = worker
             .with_peer(peer.clone())
+            .with_messages(mp)
             .spawn_realtime(stop.clone(), net_prio)?;
         threads.push(handle);
         if let Err(e) = rt {
@@ -146,7 +160,6 @@ fn main() -> Result<()> {
                 stats.clone(),
             ),
             bufs: vec![vec![0.0; MAX_BLOCK]; n.channels],
-            stats,
             slots: slots
                 .iter()
                 .enumerate()
@@ -157,13 +170,6 @@ fn main() -> Result<()> {
             running: false,
         });
     }
-    let net_views: Vec<NetView> = sources
-        .iter()
-        .map(|s| NetView {
-            port: s.port,
-            stats: s.stats.clone(),
-        })
-        .collect();
     // Where each engine slot comes from: a local port, or (source, channel).
     let slot_map: Vec<(usize, usize)> = slots
         .iter()
@@ -313,13 +319,17 @@ fn main() -> Result<()> {
             let t = session.track_slots();
             std::array::from_fn(|k| t[k].map(|s| slots[s].label()))
         },
-        nets: net_views,
         connections,
         rt_error,
     };
-    let result = gui::run(&view, &mut control, &mut session, &args.session, &|i| {
-        latency(i)
-    });
+    let result = gui::run(
+        &view,
+        links,
+        &mut control,
+        &mut session,
+        &args.session,
+        &|i| latency(i),
+    );
 
     // The writer finishes what is queued before it stops.
     stop.store(true, Relaxed);

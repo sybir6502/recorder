@@ -19,7 +19,10 @@ pub use net::{
     Peer, RecvWorker, SendQueue, SendWorker, SenderConfig, random_stream_id, receiver_link, sender,
     set_low_latency,
 };
-pub use packet::{AudioChunk, SampleFormat, UNKNOWN};
+pub use packet::{
+    AudioChunk, CUT_OFF, Control, Hello, MAX_TRACKS, Name, SampleFormat, TRACK_ACTIVE, TRACK_OWN,
+    TrackInfo, Tracks, UNKNOWN, cut_code, encode_hello, encode_tracks,
+};
 pub use receiver::{Playout, Receiver, ReceiverConfig};
 pub use rt::{Realtime, promote_current_thread};
 pub use stats::{Stats, StatsSnapshot};

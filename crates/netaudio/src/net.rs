@@ -338,6 +338,7 @@ pub struct RecvWorker {
     /// Silence after which another stream may take over.
     takeover: Duration,
     peer: Option<Arc<Peer>>,
+    messages: Option<rtrb::Producer<Control>>,
 }
 
 pub fn receiver_link(
@@ -355,6 +356,7 @@ pub fn receiver_link(
             own_stream,
             takeover: Duration::from_secs(1),
             peer: None,
+            messages: None,
         },
     )
 }
@@ -363,6 +365,13 @@ impl RecvWorker {
     /// Notes in `peer` the address the followed stream comes from.
     pub fn with_peer(mut self, peer: Arc<Peer>) -> Self {
         self.peer = Some(peer);
+        self
+    }
+
+    /// Passes control messages ([`Control::Hello`], [`Control::Tracks`]) to the other end
+    /// of `queue` (dropped while it is full). Make it a few messages deep.
+    pub fn with_messages(mut self, queue: rtrb::Producer<Control>) -> Self {
+        self.messages = Some(queue);
         self
     }
 
@@ -435,6 +444,11 @@ impl RecvWorker {
                     if self.own_stream == Some(stream) {
                         let rtt = now_ns().saturating_sub(sent) / 1000;
                         self.stats.rtt_us.store(rtt.max(1), Relaxed);
+                    }
+                }
+                Ok(Decoded::Control(m @ (Control::Hello(_) | Control::Tracks(_)))) => {
+                    if let Some(q) = self.messages.as_mut() {
+                        let _ = q.push(m);
                     }
                 }
                 Ok(Decoded::Ignored) => {}

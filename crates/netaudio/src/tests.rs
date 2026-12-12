@@ -666,3 +666,77 @@ fn reports_heard_of_the_playout() {
         None
     );
 }
+
+/// A node's stream teaches the recorder's receive thread where to answer; the answer (a
+/// monitor mix) goes back to the node's socket, and control messages come out of the
+/// message queue.
+#[test]
+fn answers_the_peer_and_passes_control_messages() {
+    let node = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rec = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rec_addr = rec.local_addr().unwrap();
+    let stats = Arc::new(Stats::default());
+    let peer = Arc::new(Peer::default());
+    let (mp, mut mc) = rtrb::RingBuffer::new(4);
+    let (_incoming, rworker) = receiver_link(rec.try_clone().unwrap(), None, stats.clone());
+    let rworker = rworker.with_peer(peer.clone()).with_messages(mp);
+    let (mut mix, sworker) = sender(
+        SenderConfig {
+            stream: 5,
+            channels: 2,
+            sample_rate: FS,
+            format: SampleFormat::F32,
+            max_block_frames: BLOCK,
+            dest: rec_addr, // unused: follows the peer
+            ping_every: None,
+        },
+        rec,
+        stats.clone(),
+    );
+    let sworker = sworker.to_peer(peer.clone());
+    let stop = Arc::new(AtomicBool::new(false));
+    let threads = [
+        rworker.spawn(stop.clone()).unwrap(),
+        sworker.spawn(stop.clone()).unwrap(),
+    ];
+    // Before the node is heard from, the mix goes nowhere.
+    let silence = [0.0f32; BLOCK];
+    assert!(mix.push(0, UNKNOWN, &[&silence, &silence], BLOCK));
+    let mut buf = [0u8; packet::MAX_DATAGRAM];
+    let c = chunk(77, 0, 1000, BLOCK, 1);
+    let n = packet::encode_audio(&c.header, c.data(), &mut buf).unwrap();
+    node.send_to(&buf[..n], rec_addr).unwrap();
+    let hello = Hello {
+        name: Name::new("bas"),
+        count: 2,
+        cuts: [0; packet::MAX_TRACKS],
+    };
+    let n = encode_hello(77, 1, &hello, &mut buf);
+    node.send_to(&buf[..n], rec_addr).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while peer.get().is_none() || mc.is_empty() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(peer.get(), Some(node.local_addr().unwrap()));
+    assert_eq!(mc.pop().unwrap(), Control::Hello(hello));
+    // Now the mix reaches the node.
+    assert!(mix.push(BLOCK as u64, UNKNOWN, &[&silence, &silence], BLOCK));
+    node.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    // (The first block may also have gone out, if the sender woke up after the peer
+    // was known.)
+    let mut got = AudioChunk::EMPTY;
+    while got.header.timestamp != BLOCK as u64 {
+        let (n, from) = node.recv_from(&mut buf).unwrap();
+        assert_eq!(from, rec_addr);
+        assert_eq!(
+            packet::decode(&buf[..n], &mut got),
+            Ok(packet::Decoded::Audio)
+        );
+        assert_eq!(got.header.stream, 5);
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for t in threads {
+        t.join().unwrap();
+    }
+}

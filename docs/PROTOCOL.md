@@ -1,4 +1,4 @@
-# Protokół audio (wersja 2)
+# Protokół audio (wersja 3)
 
 Prosty protokół na UDP do przesyłania nieskompresowanego dźwięku w sieci LAN, z
 dokładnymi znacznikami czasu. Implementacja: `crates/netaudio`.
@@ -25,8 +25,8 @@ Nagłówek wspólny (12 bajtów):
 | Bajty | Pole | Opis |
 |---|---|---|
 | 0-1 | `magic` | `"NA"` |
-| 2 | `version` | 2 (pakiety innej wersji są odrzucane) |
-| 3 | `kind` | 1 Audio, 2 Nack, 3 Ping, 4 Pong |
+| 2 | `version` | 3 (pakiety innej wersji są odrzucane) |
+| 3 | `kind` | 1 Audio, 2 Nack, 3 Ping, 4 Pong, 5 Hello, 6 Tracks |
 | 4-7 | `stream` | identyfikator strumienia |
 | 8-11 | `seq` | numer pakietu w strumieniu (zawija się); Ping/Pong: numer pingu |
 
@@ -67,7 +67,7 @@ znaczniki czasu w strumieniu.
 ## Miks odsłuchowy
 
 Recorder odsyła każdemu węzłowi jego miks (stereo, f32) z tego samego portu, na który
-węzeł nadaje, na adres i port, z którego przychodzą pakiety węzła. Węzeł nie konfiguruje
+węzeł nadaje, na adres i port, z którego przychodzą pakiety węzła (tam też idą Tracks). Węzeł nie konfiguruje
 nic więcej: jego odbiornik słucha na gnieździe, z którego nadaje. Znaczniki czasu miksu to
 zegar recordera `T` (licznik ramek JACK rozszerzony do 64 bitów); pole `heard` w miksie jest
 nieznane.
@@ -79,6 +79,20 @@ pochodzi z osi czasu `H − D` (`D` = opóźnienie limitera miksu). Nagranie śc
 dostaje więc opóźnienie `T₀ − H + D` i ląduje tam, gdzie muzyk grał względem tego, co
 słyszał. Gdy `heard` jest nieznane albo większe niż 2 s, strumień jest nagrywany jak
 wejście na żywo.
+
+### Hello (`kind` = 5) i Tracks (`kind` = 6) - sterowanie
+
+Wysyłane mniej więcej co sekundę i przy każdej zmianie, zawsze w całości (zgubiony
+pakiet nic nie psuje). Nazwy: `len` (u8, ≤ 24) i 24 bajty UTF-8 (reszta zerami).
+
+Hello, węzeł → recorder: `name` (nazwa muzyka/węzła), `count` (u8, ≤ 32), potem `count`
+bajtów przyciszeń kolejnych ścieżek w jego miksie odsłuchowym: wartość `k` = −k/2 dB,
+255 = wyłączona. Muzyk może tylko przyciszać.
+
+Tracks, recorder → węzeł: `count` (u8, ≤ 32), potem `count` × (`flags` u8, nazwa):
+bit 0 - ścieżka ma źródło, bit 1 - to ścieżka tego węzła (nie ma jej w jego miksie).
+
+Pakiet o złej długości, nazwie dłuższej niż pole albo niepoprawnym UTF-8 jest odrzucany.
 
 ## Odbiornik
 

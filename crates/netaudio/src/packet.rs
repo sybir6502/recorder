@@ -1,7 +1,7 @@
 //! Wire format (see `docs/PROTOCOL.md`). Encoding and decoding never allocate.
 
 pub const MAGIC: [u8; 2] = *b"NA";
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 /// Largest datagram we send: Ethernet MTU 1500 minus IPv4 (20) and UDP (8) headers.
 pub const MAX_DATAGRAM: usize = 1472;
 pub const HEADER_LEN: usize = 12;
@@ -22,6 +22,125 @@ const KIND_AUDIO: u8 = 1;
 const KIND_NACK: u8 = 2;
 const KIND_PING: u8 = 3;
 const KIND_PONG: u8 = 4;
+const KIND_HELLO: u8 = 5;
+const KIND_TRACKS: u8 = 6;
+
+/// Longest name in control messages, bytes of UTF-8.
+pub const NAME_LEN: usize = 24;
+/// Most tracks a control message describes.
+pub const MAX_TRACKS: usize = 32;
+/// [`Hello::cuts`] value: the track is off in the monitor mix.
+pub const CUT_OFF: u8 = 255;
+/// [`TrackInfo::flags`]: the track has a source.
+pub const TRACK_ACTIVE: u8 = 1;
+/// [`TrackInfo::flags`]: the track is the receiving node's own.
+pub const TRACK_OWN: u8 = 2;
+
+/// A short UTF-8 name of fixed capacity (plain data, no allocation).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Name {
+    len: u8,
+    bytes: [u8; NAME_LEN],
+}
+
+impl Name {
+    pub const EMPTY: Name = Name {
+        len: 0,
+        bytes: [0; NAME_LEN],
+    };
+
+    /// `s` cut to [`NAME_LEN`] bytes at a character boundary.
+    pub fn new(s: &str) -> Name {
+        let mut end = s.len().min(NAME_LEN);
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut n = Name::EMPTY;
+        n.bytes[..end].copy_from_slice(&s.as_bytes()[..end]);
+        n.len = end as u8;
+        n
+    }
+
+    pub fn as_str(&self) -> &str {
+        // Only `new` and `decode_name` (which checks UTF-8) fill it.
+        std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Debug for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_str().fmt(f)
+    }
+}
+
+impl Default for Name {
+    fn default() -> Self {
+        Name::EMPTY
+    }
+}
+
+/// Node → recorder, about once a second and on every change: who the node is and how it
+/// wants its monitor mix changed. The musician can only turn tracks down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hello {
+    pub name: Name,
+    /// Number of valid entries in `cuts`.
+    pub count: u8,
+    /// Per track (index 0 = track 1): turn it down by `cut / 2` dB in my monitor mix;
+    /// [`CUT_OFF`] = silent.
+    pub cuts: [u8; MAX_TRACKS],
+}
+
+impl Hello {
+    /// Linear gain of a cut (1 for tracks beyond `count`).
+    pub fn gain(&self, track: usize) -> f32 {
+        match self.cuts.get(track) {
+            _ if track >= self.count as usize => 1.0,
+            Some(&CUT_OFF) => 0.0,
+            Some(&c) => 10f32.powf(-(c as f32) / 40.0),
+            None => 1.0,
+        }
+    }
+}
+
+/// A cut in dB (0 or more) as a [`Hello::cuts`] value, `None` = off.
+pub fn cut_code(db: Option<f32>) -> u8 {
+    match db {
+        Some(d) if d.is_finite() => (d.max(0.0) * 2.0).round().min(254.0) as u8,
+        _ => CUT_OFF,
+    }
+}
+
+/// One track in a [`Tracks`] message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct TrackInfo {
+    pub name: Name,
+    /// [`TRACK_ACTIVE`], [`TRACK_OWN`].
+    pub flags: u8,
+}
+
+/// Recorder → node, about once a second: the tracks of the session, for the node's list
+/// of what it can turn down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tracks {
+    pub count: u8,
+    pub tracks: [TrackInfo; MAX_TRACKS],
+}
+
+impl Default for Tracks {
+    fn default() -> Self {
+        Tracks {
+            count: 0,
+            tracks: [TrackInfo::default(); MAX_TRACKS],
+        }
+    }
+}
+
+impl Tracks {
+    pub fn valid(&self) -> &[TrackInfo] {
+        &self.tracks[..(self.count as usize).min(MAX_TRACKS)]
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleFormat {
@@ -110,10 +229,14 @@ impl AudioChunk {
     }
 }
 
+// Plain data on purpose: it travels through lock-free queues without allocating.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
     Ping { stream: u32, seq: u32, sent: u64 },
     Pong { stream: u32, seq: u32, sent: u64 },
+    Hello(Hello),
+    Tracks(Tracks),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -127,6 +250,7 @@ pub enum DecodeError {
 }
 
 /// What a datagram turned out to be. Audio is decoded in place into a caller's chunk.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decoded {
     Audio,
@@ -214,6 +338,48 @@ pub fn encode_pong(stream: u32, seq: u32, sent: u64, buf: &mut [u8]) -> usize {
     20
 }
 
+fn put_name(buf: &mut [u8], at: usize, n: &Name) -> usize {
+    buf[at] = n.len;
+    buf[at + 1..at + 1 + NAME_LEN].copy_from_slice(&n.bytes);
+    at + 1 + NAME_LEN
+}
+
+fn get_name(b: &[u8], at: usize) -> Result<Name, DecodeError> {
+    let len = b[at] as usize;
+    if len > NAME_LEN {
+        return Err(DecodeError::BadHeader);
+    }
+    let mut n = Name::EMPTY;
+    n.bytes.copy_from_slice(&b[at + 1..at + 1 + NAME_LEN]);
+    std::str::from_utf8(&n.bytes[..len]).map_err(|_| DecodeError::BadHeader)?;
+    n.bytes[len..].fill(0);
+    n.len = len as u8;
+    Ok(n)
+}
+
+/// Encodes a [`Hello`]. `buf` needs [`MAX_DATAGRAM`] bytes.
+pub fn encode_hello(stream: u32, seq: u32, h: &Hello, buf: &mut [u8]) -> usize {
+    put_header(buf, KIND_HELLO, stream, seq);
+    let at = put_name(buf, HEADER_LEN, &h.name);
+    let count = (h.count as usize).min(MAX_TRACKS);
+    buf[at] = count as u8;
+    buf[at + 1..at + 1 + count].copy_from_slice(&h.cuts[..count]);
+    at + 1 + count
+}
+
+/// Encodes a [`Tracks`] message. `buf` needs [`MAX_DATAGRAM`] bytes.
+pub fn encode_tracks(stream: u32, seq: u32, t: &Tracks, buf: &mut [u8]) -> usize {
+    put_header(buf, KIND_TRACKS, stream, seq);
+    let tracks = t.valid();
+    buf[HEADER_LEN] = tracks.len() as u8;
+    let mut at = HEADER_LEN + 1;
+    for tr in tracks {
+        buf[at] = tr.flags;
+        at = put_name(buf, at + 1, &tr.name);
+    }
+    at
+}
+
 /// Decodes a datagram. Audio goes into `chunk` (samples converted to f32); anything
 /// malformed is rejected without touching more than the chunk.
 pub fn decode(b: &[u8], chunk: &mut AudioChunk) -> Result<Decoded, DecodeError> {
@@ -290,6 +456,44 @@ pub fn decode(b: &[u8], chunk: &mut AudioChunk) -> Result<Decoded, DecodeError> 
             } else {
                 Control::Pong { stream, seq, sent }
             }))
+        }
+        KIND_HELLO => {
+            let at = HEADER_LEN + 1 + NAME_LEN;
+            if b.len() < at + 1 {
+                return Err(DecodeError::TooShort);
+            }
+            let name = get_name(b, HEADER_LEN)?;
+            let count = b[at] as usize;
+            if count > MAX_TRACKS || b.len() != at + 1 + count {
+                return Err(DecodeError::BadLength);
+            }
+            let mut cuts = [0u8; MAX_TRACKS];
+            cuts[..count].copy_from_slice(&b[at + 1..]);
+            Ok(Decoded::Control(Control::Hello(Hello {
+                name,
+                count: count as u8,
+                cuts,
+            })))
+        }
+        KIND_TRACKS => {
+            if b.len() < HEADER_LEN + 1 {
+                return Err(DecodeError::TooShort);
+            }
+            let count = b[HEADER_LEN] as usize;
+            let entry = 2 + NAME_LEN;
+            if count > MAX_TRACKS || b.len() != HEADER_LEN + 1 + count * entry {
+                return Err(DecodeError::BadLength);
+            }
+            let mut t = Tracks {
+                count: count as u8,
+                ..Tracks::default()
+            };
+            for (k, tr) in t.tracks[..count].iter_mut().enumerate() {
+                let at = HEADER_LEN + 1 + k * entry;
+                tr.flags = b[at];
+                tr.name = get_name(b, at + 1)?;
+            }
+            Ok(Decoded::Control(Control::Tracks(t)))
         }
         KIND_NACK => Ok(Decoded::Ignored),
         k => Err(DecodeError::BadKind(k)),
@@ -409,5 +613,63 @@ mod tests {
                 sent: 3
             }))
         );
+    }
+
+    #[test]
+    fn control_messages_round_trip() {
+        let mut buf = [0u8; MAX_DATAGRAM];
+        let mut chunk = AudioChunk::EMPTY;
+        let mut hello = Hello {
+            name: Name::new("Gitara Ząbek"),
+            count: 5,
+            cuts: [0; MAX_TRACKS],
+        };
+        hello.cuts[1] = cut_code(Some(6.0));
+        hello.cuts[4] = cut_code(None);
+        let n = encode_hello(9, 1, &hello, &mut buf);
+        assert_eq!(
+            decode(&buf[..n], &mut chunk),
+            Ok(Decoded::Control(Control::Hello(hello)))
+        );
+        assert_eq!(hello.gain(0), 1.0);
+        assert!((hello.gain(1) - 0.501).abs() < 0.001);
+        assert_eq!(hello.gain(4), 0.0);
+        assert_eq!(hello.gain(20), 1.0);
+
+        let mut t = Tracks {
+            count: 3,
+            ..Tracks::default()
+        };
+        t.tracks[0] = TrackInfo {
+            name: Name::new("wokal"),
+            flags: TRACK_ACTIVE,
+        };
+        t.tracks[2] = TrackInfo {
+            name: Name::new("ja"),
+            flags: TRACK_ACTIVE | TRACK_OWN,
+        };
+        let n = encode_tracks(9, 2, &t, &mut buf);
+        assert_eq!(
+            decode(&buf[..n], &mut chunk),
+            Ok(Decoded::Control(Control::Tracks(t)))
+        );
+        // Damaged messages are rejected.
+        assert!(decode(&buf[..n - 1], &mut chunk).is_err());
+        buf[HEADER_LEN] = 40;
+        assert!(decode(&buf[..n], &mut chunk).is_err());
+        let n = encode_hello(9, 1, &hello, &mut buf);
+        buf[HEADER_LEN] = 30; // name longer than the field
+        assert!(decode(&buf[..n], &mut chunk).is_err());
+        buf[HEADER_LEN] = 2;
+        buf[HEADER_LEN + 1] = 0xFF; // not UTF-8
+        assert!(decode(&buf[..n], &mut chunk).is_err());
+    }
+
+    #[test]
+    fn names_are_cut_at_character_boundaries() {
+        let n = Name::new("ąąąąąąąąąąąąąąąąąąąą"); // 40 bytes
+        assert_eq!(n.as_str().len(), 24);
+        assert_eq!(n.as_str(), "ąąąąąąąąąąąą");
+        assert_eq!(Name::new("bas").as_str(), "bas");
     }
 }

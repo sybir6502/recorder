@@ -37,8 +37,9 @@ miksuje i rozsyła każdemu muzykowi jego miks odsłuchowy. Linux (PipeWire prze
 - **Audio**: własny protokół na UDP (`docs/PROTOCOL.md`), jeden pakiet na okres JACK,
   bez kompresji (16 kanałów × 48 kHz × 32 bity ≈ 25 Mbit/s). Pole formatu zostawia miejsce
   na Opus (praca przez internet - później).
-- **Sterowanie**: TCP (sesja, lista strumieni, przypisanie do ścieżek, transport, tempo,
-  przyciszenia odsłuchu), wykrywanie przez mDNS. Etap 1 obywa się bez niego (adresy z CLI).
+- **Sterowanie**: komunikaty UDP w tym samym gnieździe co dźwięk (od etapu 4: nazwa węzła,
+  przyciszenia odsłuchu, lista ścieżek; później transport i tempo), stan wysyłany w całości
+  co sekundę. Wykrywanie przez mDNS później (na razie adres recordera z CLI).
 - **Wątki**: gniazda obsługują osobne wątki; callback JACK widzi tylko kolejki `rtrb`.
   Wątki sieciowe mają priorytet czasu rzeczywistego tuż pod wątkiem audio (`netaudio::rt`):
   `SCHED_FIFO`, gdy pozwala `RLIMIT_RTPRIO` (np. grupa `pipewire`), w przeciwnym razie
@@ -149,6 +150,9 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
      to całe opóźnienie w obie strony (kilka tysięcy próbek).
    - 4b. Sterowanie (protokół v3): węzeł przedstawia się nazwą i wysyła przyciszenia,
      recorder - nazwy ścieżek i które są węzła.
+     ✅ Komunikaty Hello/Tracks na UDP w tym samym gnieździe co dźwięk (zamiast osobnego
+     TCP: bez dodatkowych portów i konfiguracji, stan wysyłany w całości co sekundę);
+     recorder mnoży wysyłki do miksu węzła przez jego przyciszenia i pokazuje jego nazwę.
    - 4c. Okno lanbridge (suwaki „miks” i „ja”, przyciszenia ścieżek), widok „odsłuch:
      muzyk” w konsoli recordera, ustawienia miksów odsłuchowych w sesji.
 5. Biblioteka efektów (od razu dostępna w looperze).

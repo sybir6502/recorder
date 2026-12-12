@@ -13,7 +13,7 @@ use engine::dsp::eq::{
 use engine::dsp::{EqSettings, Shape, gain_to_db};
 use engine::{Command, Control, FADER_MAX_DB, FADER_MIN_DB, Strip, TRACKS, TRIM_MAX_DB};
 
-use crate::NetView;
+use crate::NetLink;
 use crate::session::{Session, Take};
 
 /// What the window shows besides the session and the engine status.
@@ -22,7 +22,6 @@ pub struct View {
     pub created: bool,
     /// Source of each track, if any.
     pub labels: [Option<String>; TRACKS],
-    pub nets: Vec<NetView>,
     pub connections: Vec<String>,
     pub rt_error: Option<String>,
 }
@@ -95,8 +94,21 @@ impl Meter {
     }
 }
 
+/// A network input and what its node told us.
+struct Node {
+    link: NetLink,
+    hello: Option<netaudio::Hello>,
+}
+
+/// How often the track list goes to every node.
+const TRACKS_EVERY: Duration = Duration::from_secs(1);
+
 struct Gui<'a> {
     view: &'a View,
+    nodes: Vec<Node>,
+    control_stream: u32,
+    control_seq: u32,
+    last_tracks: Instant,
     control: &'a mut Control,
     session: &'a mut Session,
     dir: &'a Path,
@@ -121,6 +133,7 @@ struct Gui<'a> {
 /// `i`. The session is saved when the window closes.
 pub fn run(
     view: &View,
+    links: Vec<NetLink>,
     control: &mut Control,
     session: &mut Session,
     dir: &Path,
@@ -154,6 +167,13 @@ pub fn run(
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             Ok(Box::new(Gui {
                 view,
+                nodes: links
+                    .into_iter()
+                    .map(|link| Node { link, hello: None })
+                    .collect(),
+                control_stream: netaudio::random_stream_id(),
+                control_seq: 0,
+                last_tracks: Instant::now() - TRACKS_EVERY,
                 control,
                 session: &mut *session,
                 dir,
@@ -186,8 +206,83 @@ impl Gui<'_> {
         self.control.status.recording.load(Relaxed)
     }
 
+    /// Name of a track: its node's name and channel once the node introduced itself,
+    /// else where it comes from.
+    fn track_label(&self, track: usize) -> Option<String> {
+        for (i, node) in self.nodes.iter().enumerate() {
+            let own = self.session.own_tracks(i);
+            if own.contains(&track)
+                && let Some(h) = &node.hello
+                && !h.name.as_str().is_empty()
+            {
+                return Some(format!("{} {}", h.name.as_str(), track - own.start + 1));
+            }
+        }
+        self.view.labels[track].clone()
+    }
+
+    /// Monitor mix of node `i`: the session's sends times the musician's own cuts.
+    fn send_monitor(&mut self, i: usize) {
+        if i >= engine::MONITORS {
+            return;
+        }
+        let mut gains = self.session.monitor_gains(i);
+        if let Some(h) = &self.nodes[i].hello {
+            for (t, g) in gains.iter_mut().enumerate() {
+                *g *= h.gain(t);
+            }
+        }
+        self.control.send(Command::Sends { monitor: i, gains });
+    }
+
+    /// Control messages from the nodes, and our track list to them.
+    fn talk_to_nodes(&mut self) {
+        for i in 0..self.nodes.len() {
+            let mut changed = false;
+            while let Ok(m) = self.nodes[i].link.messages.pop() {
+                if let netaudio::Control::Hello(h) = m
+                    && self.nodes[i].hello != Some(h)
+                {
+                    self.nodes[i].hello = Some(h);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.send_monitor(i);
+            }
+        }
+        if self.last_tracks.elapsed() < TRACKS_EVERY {
+            return;
+        }
+        self.last_tracks = Instant::now();
+        let mut buf = [0u8; 1500];
+        for (i, node) in self.nodes.iter().enumerate() {
+            let Some(peer) = node.link.peer.get() else {
+                continue;
+            };
+            let own = self.session.own_tracks(i);
+            let mut list = netaudio::Tracks {
+                count: TRACKS as u8,
+                ..Default::default()
+            };
+            for (t, info) in list.tracks[..TRACKS].iter_mut().enumerate() {
+                info.name = netaudio::Name::new(&self.track_label(t).unwrap_or_default());
+                if self.view.labels[t].is_some() {
+                    info.flags |= netaudio::TRACK_ACTIVE;
+                }
+                if own.contains(&t) {
+                    info.flags |= netaudio::TRACK_OWN;
+                }
+            }
+            self.control_seq = self.control_seq.wrapping_add(1);
+            let n = netaudio::encode_tracks(self.control_stream, self.control_seq, &list, &mut buf);
+            let _ = node.link.socket.send_to(&buf[..n], peer);
+        }
+    }
+
     /// Engine status: latencies, the take's progress, meters.
     fn poll(&mut self) {
+        self.talk_to_nodes();
         if self.last_latency.elapsed() >= Duration::from_secs(1) {
             self.last_latency = Instant::now();
             for i in 0..self.session.local.len() {
@@ -388,7 +483,7 @@ impl Gui<'_> {
             });
         });
         ui.horizontal_wrapped(|ui| {
-            for n in &self.view.nets {
+            for n in &self.nodes {
                 net_status(ui, n, self.view.sample_rate);
                 ui.add_space(14.0);
             }
@@ -409,7 +504,7 @@ impl Gui<'_> {
     }
 
     fn strip(&mut self, ui: &mut egui::Ui, k: usize) {
-        let label = self.view.labels[k].clone();
+        let label = self.track_label(k);
         let mut s = self.session.mix[k];
         let selected = self.selected == Selected::Track(k);
         let height = ui.available_height();
@@ -563,8 +658,7 @@ impl Gui<'_> {
                 format!(
                     "Korektor - ścieżka {}{}",
                     k + 1,
-                    self.view.labels[k]
-                        .as_deref()
+                    self.track_label(k)
                         .map(|l| format!(" ({l})"))
                         .unwrap_or_default()
                 ),
@@ -652,10 +746,15 @@ impl eframe::App for Gui<'_> {
 }
 
 /// Status of one network input: a light and the receive buffer.
-fn net_status(ui: &mut egui::Ui, n: &NetView, sample_rate: u32) {
+fn net_status(ui: &mut egui::Ui, node: &Node, sample_rate: u32) {
+    let n = &node.link;
     let r = n.stats.snapshot();
+    let name = node
+        .hello
+        .map(|h| format!(" {}", h.name.as_str()))
+        .unwrap_or_default();
     let (color, text) = if r.stream == 0 {
-        (Color32::DARK_GRAY, format!(":{}  czekam", n.port))
+        (Color32::DARK_GRAY, format!(":{}{name}  czekam", n.port))
     } else {
         let ms = |f: i64| f as f64 * 1000.0 / sample_rate as f64;
         let color = if r.lost + r.concealed_frames > 0 {
@@ -666,7 +765,7 @@ fn net_status(ui: &mut egui::Ui, n: &NetView, sample_rate: u32) {
         (
             color,
             format!(
-                ":{}  bufor {:.1} ms (cel {:.1})  zgubione {}  ukryte {}",
+                ":{}{name}  bufor {:.1} ms (cel {:.1})  zgubione {}  ukryte {}",
                 n.port,
                 ms(r.fill),
                 ms(r.target),
