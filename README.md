@@ -90,11 +90,18 @@ Okno:
   przycisk z czasami go włącza i wyłącza (zakres widać na osi czasu na czerwono).
   Nagrywaj zaczyna wtedy 2 s przed zakresem i kończy 0,5 s po nim; uzbrojone ścieżki
   słychać na żywo tylko w zakresie, a poza nim ich dotychczasowe nagranie. Nowe nagranie
-  zastępuje stare tylko w zakresie, z płynnym przejściem na granicach. Wybór starszego
-  podejścia w menu ścieżki cofa wstawkę.
+  zastępuje stare tylko w zakresie, z płynnym przejściem na granicach. Usunięcie bloku
+  wstawki z osi czasu cofa wstawkę.
+- **Konsola / Oś czasu** (przełącznik pod wstawką): oś czasu pokazuje wiersz na ścieżkę
+  z nagraniami jako blokami (z przebiegiem fali). Każde nagrywanie dodaje nowe bloki na
+  nagrywanych ścieżkach; nowszy blok przykrywa starszy tam, gdzie się nakładają.
+  - przeciągnięcie bloku przesuwa go po osi (z klawiszem Shift całe podejście, żeby
+    ścieżki nagrane razem się nie rozjechały);
+  - prawy przycisk na bloku: „Usuń z osi” (nagranie zostaje na dysku), „Na wierzch”;
+  - prawy przycisk w pustym miejscu wiersza: wstawia z powrotem dowolne podejście tej
+    ścieżki w jego pierwotnym miejscu;
+  - kliknięcie w tło przenosi tam odtwarzanie; Ctrl+kółko albo suwak powiększa.
 - **Konsola**: pasek na ścieżkę:
-  - pod nazwą bieżące nagranie ścieżki („nagranie 3”); kliknięcie pozwala wybrać
-    starsze podejście albo „bez nagrania”;
   - przycisk ● uzbraja ścieżkę do nagrywania;
   - pasek pod nim to poziom nagrywanego sygnału z lampką przesterowania;
   - wzmocnienie wejściowe i odwrócenie fazy (Ø);

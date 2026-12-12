@@ -19,7 +19,9 @@ use engine::{
 };
 
 use crate::NetLink;
-use crate::session::{Punch, PunchRange, Session, Take};
+use crate::session::{Punch, PunchRange, Region, Session, Take};
+
+mod timeline;
 
 /// What the window shows besides the session and the engine status.
 pub struct View {
@@ -76,6 +78,12 @@ struct Pending {
     started: bool,
     /// A punch-in: its range and what it is laid over.
     punch: Option<Punch>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Console,
+    Timeline,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -147,6 +155,16 @@ struct Gui<'a> {
     last_recorded: u32,
     /// The "clear the session?" dialog is open.
     confirm_clear: bool,
+    /// What the window shows below the transport.
+    mode: Mode,
+    peaks: timeline::Peaks,
+    /// Timeline zoom (1: the whole song fits).
+    tl_zoom: f32,
+    drag: Option<timeline::Drag>,
+    /// Where the timeline's menu was opened: track and frame.
+    tl_menu: Option<(usize, u64)>,
+    /// The timeline changed while playing: play on from the same place with it.
+    relocate: bool,
     /// The tracks' recordings changed: hand them to the engine again.
     clips_dirty: bool,
     /// Position being dragged on the timeline bar, seconds.
@@ -228,6 +246,12 @@ pub fn run(
                 written_seen: 0,
                 last_recorded: 0,
                 confirm_clear: false,
+                mode: Mode::Console,
+                peaks: timeline::Peaks::new(),
+                tl_zoom: 1.0,
+                drag: None,
+                tl_menu: None,
+                relocate: false,
                 clips_dirty: false,
                 seek: None,
                 message,
@@ -369,8 +393,14 @@ impl Gui<'_> {
                 });
                 let missed = punch.as_ref().is_some_and(|p| p.from >= p.to);
                 if !missed {
+                    let trim = punch.as_ref().map(|p| (p.from - start, p.to - start));
                     for &track in &tracks {
-                        self.session.clips[track - 1] = Some(number);
+                        let r = Region {
+                            take: number,
+                            offset: start,
+                            trim,
+                        };
+                        self.session.add_region(track - 1, r);
                     }
                 }
                 let what = if punch.is_some() {
@@ -421,9 +451,17 @@ impl Gui<'_> {
         if written != self.written_seen || self.clips_dirty {
             self.written_seen = written;
             self.clips_dirty = false;
-            let playable = self.playable_base.max(written);
-            self.control
-                .set_clips(&self.session.engine_clips(self.dir, playable));
+            let playable = self.playable();
+            self.control.set_clips(&self.session.engine_clips(
+                self.dir,
+                playable,
+                self.view.sample_rate,
+            ));
+            // Play on with the changed timeline.
+            if std::mem::take(&mut self.relocate) && self.playing() && !self.recording() {
+                let pos = self.control.status.timeline.load(Relaxed);
+                self.control.send(Command::Locate(pos));
+            }
         }
         let status = &self.control.status;
         let now = Instant::now();
@@ -461,6 +499,12 @@ impl Gui<'_> {
         }
     }
 
+    /// Takes up to this number are complete on disk.
+    fn playable(&self) -> u32 {
+        let written = self.control.status.last_take_written.load(Relaxed);
+        self.playable_base.max(written)
+    }
+
     fn playing(&self) -> bool {
         self.control.status.playing.load(Relaxed)
     }
@@ -493,7 +537,7 @@ impl Gui<'_> {
                 Punch {
                     from,
                     to,
-                    over: tracks.iter().map(|&k| self.session.clips[k - 1]).collect(),
+                    over: Vec::new(),
                 }
             });
             self.control.send(Command::Record);
@@ -589,6 +633,7 @@ impl Gui<'_> {
         status.last_take_written.store(0, Relaxed);
         self.playable_base = 0;
         self.written_seen = 0;
+        self.peaks = timeline::Peaks::new();
         self.last_recorded = 0;
         self.clips_dirty = true;
         self.dirty = None;
@@ -866,6 +911,9 @@ impl Gui<'_> {
         self.timeline_bar(ui);
         self.punch_bar(ui);
         ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.mode, Mode::Console, "Konsola");
+            ui.selectable_value(&mut self.mode, Mode::Timeline, "Oś czasu");
+            ui.add_space(14.0);
             for n in &self.nodes {
                 net_status(ui, n, self.view.sample_rate);
                 ui.add_space(14.0);
@@ -960,7 +1008,6 @@ impl Gui<'_> {
                             .as_deref()
                             .unwrap_or("Ścieżka bez źródła (session.json)"),
                     );
-                    self.clip_menu(ui, k);
                     let armed = self.armed[k];
                     let arm = egui::Button::new("")
                         .fill(if armed {
@@ -1078,53 +1125,6 @@ impl Gui<'_> {
     }
 
     /// Which recording a track plays: the current one, older takes, or none.
-    fn clip_menu(&mut self, ui: &mut egui::Ui, k: usize) {
-        let current = self.session.clip(k).map(|t| t.number);
-        let sr = self.view.sample_rate as f64;
-        let takes: Vec<(u32, String)> = self
-            .session
-            .track_takes(k)
-            .map(|t| {
-                let at = |f: u64| clock_text(f as f64 / sr);
-                let what = match &t.punch {
-                    Some(p) => format!("wstawka {} – {}", at(p.from), at(p.to)),
-                    None => format!("od {}  ·  {}", at(t.start), clock_text(t.seconds)),
-                };
-                (t.number, what)
-            })
-            .collect();
-        let (text, color) = match current {
-            Some(n) => (format!("nagranie {n}"), GREEN),
-            None => ("nagranie –".to_string(), Color32::GRAY),
-        };
-        let mut choice = None;
-        ui.add_enabled_ui(!takes.is_empty(), |ui| {
-            ui.menu_button(RichText::new(text).small().color(color), |ui| {
-                ui.label(RichText::new("Co gra ta ścieżka:").weak());
-                for (n, what) in takes.iter().rev() {
-                    let n = *n;
-                    let line = format!("podejście {n}  ·  {what}");
-                    if ui.selectable_label(current == Some(n), line).clicked() {
-                        choice = Some(Some(n));
-                    }
-                }
-                if ui
-                    .selectable_label(current.is_none(), "bez nagrania")
-                    .clicked()
-                {
-                    choice = Some(None);
-                }
-            })
-            .response
-            .on_hover_text("Nagranie, które gra ta ścieżka; starsze podejścia zostają na dysku");
-        });
-        if let Some(c) = choice {
-            self.session.clips[k] = c;
-            self.clips_dirty = true;
-            self.dirty.get_or_insert_with(Instant::now);
-        }
-    }
-
     fn master_strip(&mut self, ui: &mut egui::Ui) {
         let mut m = self.session.master;
         let selected = self.selected == Selected::Master;
@@ -1431,6 +1431,11 @@ impl eframe::App for Gui<'_> {
             self.transport(ui);
             ui.add_space(4.0);
         });
+        if self.mode == Mode::Timeline {
+            egui::CentralPanel::default().show(ui, |ui| self.timeline(ui));
+            ctx.request_repaint_after(Duration::from_millis(33));
+            return;
+        }
         egui::Panel::bottom("eq")
             .resizable(true)
             .default_size(300.0)

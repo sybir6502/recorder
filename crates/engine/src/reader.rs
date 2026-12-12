@@ -106,6 +106,27 @@ impl Source {
     }
 }
 
+/// Peak levels of a mono float WAV file for drawing: the largest magnitude of every
+/// `step` samples. Reads the whole file; call it outside the audio thread.
+pub fn read_peaks(path: &std::path::Path, step: usize) -> std::io::Result<Vec<f32>> {
+    let mut wav = hound::WavReader::open(path).map_err(std::io::Error::other)?;
+    let step = step.max(1);
+    let mut out = Vec::with_capacity(wav.duration() as usize / step + 1);
+    let mut peak = 0.0f32;
+    for (k, v) in wav.samples::<f32>().enumerate() {
+        let v = v.ok().filter(|v| v.is_finite()).unwrap_or(0.0);
+        peak = peak.max(v.abs());
+        if (k + 1).is_multiple_of(step) {
+            out.push(peak);
+            peak = 0.0;
+        }
+    }
+    if !(wav.duration() as usize).is_multiple_of(step) {
+        out.push(peak);
+    }
+    Ok(out)
+}
+
 /// The disk side of playback; run it in its own thread with [`Reader::spawn`].
 pub struct Reader {
     shared: Arc<PlayShared>,

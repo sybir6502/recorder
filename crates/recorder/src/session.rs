@@ -54,6 +54,17 @@ pub struct Punch {
     pub over: Vec<Option<u32>>,
 }
 
+/// A take's recording of one track, placed on the timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Region {
+    pub take: u32,
+    /// Timeline position of the recording's first frame.
+    pub offset: u64,
+    /// The part that plays, frames of the recording (`None`: all of it; a punch-in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<(u64, u64)>,
+}
+
 /// The punch-in range set on the timeline (frames) and whether recording uses it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PunchRange {
@@ -94,10 +105,14 @@ pub struct Session {
     pub buffer_ms: f64,
     #[serde(default)]
     pub takes: Vec<Take>,
-    /// Per track 1-16: the take whose recording it plays (`null`: none). Missing: each
-    /// track plays its latest recording.
+    /// Per track 1-16: the recordings on its timeline, bottom first (a later block
+    /// covers an earlier one where they overlap). Missing: built from `clips` of older
+    /// files, or each track's latest recording.
     #[serde(default)]
-    pub clips: Vec<Option<u32>>,
+    pub lanes: Vec<Vec<Region>>,
+    /// Older files: per track the take it played (read only, turned into `lanes`).
+    #[serde(default, rename = "clips", skip_serializing)]
+    old_clips: Vec<Option<u32>>,
     /// The punch-in range.
     #[serde(default)]
     pub punch: PunchRange,
@@ -137,7 +152,8 @@ impl Default for Session {
                 .collect(),
             buffer_ms: default_buffer_ms(),
             takes: Vec::new(),
-            clips: vec![None; TRACKS],
+            lanes: vec![Vec::new(); TRACKS],
+            old_clips: Vec::new(),
             punch: PunchRange::default(),
             mix: Vec::new(),
             master: Master::default(),
@@ -168,7 +184,7 @@ impl Session {
             let mut s = s;
             s.validate().with_context(|| format!("błąd w {path:?}"))?;
             s.complete_mix();
-            s.complete_clips();
+            s.complete_lanes();
             Ok((s, false))
         } else {
             std::fs::create_dir_all(dir).with_context(|| format!("{dir:?}"))?;
@@ -209,40 +225,45 @@ impl Session {
         self.mix.truncate(TRACKS);
     }
 
-    /// Gives every track its recording: older session files (without `clips`) play each
-    /// track's latest take; unknown take numbers are dropped.
-    pub fn complete_clips(&mut self) {
-        while self.clips.len() < TRACKS {
-            let track = self.clips.len();
-            let latest = self.track_takes(track).map(|t| t.number).max();
-            self.clips.push(latest);
+    /// Gives every track its timeline: older session files are converted (the takes
+    /// they played, or each track's latest take); blocks of unknown takes are dropped.
+    pub fn complete_lanes(&mut self) {
+        if self.lanes.is_empty() {
+            self.lanes = (0..TRACKS)
+                .map(|track| {
+                    self.legacy_layers(track)
+                        .into_iter()
+                        .map(|t| Region {
+                            take: t.number,
+                            offset: t.start,
+                            trim: t.punch.as_ref().map(|p| {
+                                (p.from.saturating_sub(t.start), p.to.saturating_sub(t.start))
+                            }),
+                        })
+                        .collect()
+                })
+                .collect();
         }
-        self.clips.truncate(TRACKS);
+        self.old_clips.clear();
+        self.lanes.resize(TRACKS, Vec::new());
         for track in 0..TRACKS {
-            if self.clip(track).is_none() {
-                self.clips[track] = None;
-            }
+            let mut lane = std::mem::take(&mut self.lanes[track]);
+            lane.retain(|r| self.take_of(track, r.take).is_some());
+            self.lanes[track] = lane;
         }
     }
 
-    /// Takes that recorded `track` (0-based), oldest first.
-    pub fn track_takes(&self, track: usize) -> impl Iterator<Item = &Take> {
-        self.takes
-            .iter()
-            .filter(move |t| t.tracks.contains(&(track + 1)))
-    }
-
-    /// The take `track` (0-based) plays, if any.
-    pub fn clip(&self, track: usize) -> Option<&Take> {
-        let number = self.clips.get(track).copied().flatten()?;
-        self.track_takes(track).find(|t| t.number == number)
-    }
-
-    /// The takes `track` (0-based) plays, bottom first: its recording and, for a
-    /// punch-in, the takes below it.
-    pub fn layers(&self, track: usize) -> Vec<&Take> {
+    /// The takes an older file had `track` play, bottom first (its take and, for a
+    /// punch-in, the takes below it).
+    fn legacy_layers(&self, track: usize) -> Vec<&Take> {
+        let latest = || self.track_takes(track).map(|t| t.number).max();
+        let first = if self.old_clips.is_empty() {
+            latest()
+        } else {
+            self.old_clips.get(track).copied().flatten()
+        };
         let mut out = Vec::new();
-        let mut take = self.clip(track);
+        let mut take = first.and_then(|n| self.take_of(track, n));
         while let Some(t) = take {
             out.push(t);
             // Only older takes lie below (no loops from hand-edited files).
@@ -252,27 +273,58 @@ impl Session {
             });
             take = below
                 .filter(|&n| n < t.number)
-                .and_then(|n| self.track_takes(track).find(|x| x.number == n));
+                .and_then(|n| self.take_of(track, n));
         }
         out.reverse();
         out
     }
 
+    /// Takes that recorded `track` (0-based), oldest first.
+    pub fn track_takes(&self, track: usize) -> impl Iterator<Item = &Take> {
+        self.takes
+            .iter()
+            .filter(move |t| t.tracks.contains(&(track + 1)))
+    }
+
+    /// Take `number`, if it recorded `track` (0-based).
+    pub fn take_of(&self, track: usize, number: u32) -> Option<&Take> {
+        self.track_takes(track).find(|t| t.number == number)
+    }
+
+    /// Frames of take `number` (0 if unknown).
+    pub fn take_frames(&self, number: u32, sample_rate: u32) -> u64 {
+        self.takes
+            .iter()
+            .find(|t| t.number == number)
+            .map_or(0, |t| (t.seconds * sample_rate as f64).round() as u64)
+    }
+
+    /// Where a block plays on the timeline: `from..to`, frames.
+    pub fn span(&self, r: &Region, sample_rate: u32) -> (u64, u64) {
+        let (a, b) = r.trim.unwrap_or((0, self.take_frames(r.take, sample_rate)));
+        (r.offset + a, r.offset + b)
+    }
+
+    /// Puts a new recording on top of a track's timeline.
+    pub fn add_region(&mut self, track: usize, r: Region) {
+        if let Some(lane) = self.lanes.get_mut(track) {
+            lane.push(r);
+        }
+    }
+
     /// The tracks' recordings for the engine, from takes numbered up to `playable`
     /// (later ones may still be being written).
-    pub fn engine_clips(&self, dir: &Path, playable: u32) -> Vec<Option<Clip>> {
+    pub fn engine_clips(&self, dir: &Path, playable: u32, sample_rate: u32) -> Vec<Option<Clip>> {
         (0..TRACKS)
             .map(|track| {
                 let mut clip = Clip::default();
-                for t in self.layers(track) {
-                    if t.number > playable {
+                for r in self.lanes.get(track).into_iter().flatten() {
+                    if r.take > playable {
                         continue;
                     }
-                    let path = engine::track_file(&engine::take_dir(dir, t.number), track);
-                    match &t.punch {
-                        Some(p) => clip.overlay(path, t.start, p.from, p.to),
-                        None => clip = Clip::whole(path, t.start),
-                    }
+                    let path = engine::track_file(&engine::take_dir(dir, r.take), track);
+                    let (from, to) = self.span(r, sample_rate);
+                    clip.overlay(path, r.offset, from, to);
                 }
                 (!clip.segments.is_empty()).then_some(clip)
             })
@@ -281,9 +333,10 @@ impl Session {
 
     /// End of the last recording on the timeline, frames.
     pub fn length(&self, sample_rate: u32) -> u64 {
-        (0..TRACKS)
-            .flat_map(|t| self.layers(t))
-            .map(|t| t.start + (t.seconds * sample_rate as f64) as u64)
+        self.lanes
+            .iter()
+            .flatten()
+            .map(|r| self.span(r, sample_rate).1)
             .max()
             .unwrap_or(0)
     }
@@ -515,7 +568,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let (mut s, created) = Session::open(&dir).unwrap();
         assert!(created);
-        assert_eq!(s.clips, [None; TRACKS]);
+        assert!(s.lanes.len() == TRACKS && s.lanes.iter().all(Vec::is_empty));
         s.mix[4].eq.bands[2].gain_db = -4.5;
         s.effects.reverb.time_s = 3.2;
         s.effects.returns[engine::REVERB].fader_db = -4.0;
@@ -532,7 +585,14 @@ mod tests {
             start: 0,
             punch: None,
         });
-        s.complete_clips();
+        s.add_region(
+            0,
+            Region {
+                take: 1,
+                offset: 0,
+                trim: None,
+            },
+        );
         s.save(&dir).unwrap();
         let (again, created) = Session::open(&dir).unwrap();
         assert!(!created);
@@ -593,7 +653,7 @@ mod tests {
     }
 
     #[test]
-    fn tracks_play_their_chosen_recordings_on_the_timeline() {
+    fn tracks_play_their_blocks_on_the_timeline() {
         let take = |number, tracks: Vec<usize>, start| Take {
             number,
             seconds: 2.0,
@@ -607,50 +667,98 @@ mod tests {
                 take(2, vec![3], 48_000),
                 take(3, vec![1], 0),
             ],
+            lanes: Vec::new(),
             ..Session::default()
         };
         // An older file without `clips`: every track plays its latest recording.
-        s.clips.clear();
-        s.complete_clips();
-        assert_eq!(&s.clips[..4], &[Some(3), Some(1), Some(2), None]);
+        s.complete_lanes();
+        let numbers = |s: &Session, t: usize| s.lanes[t].iter().map(|r| r.take).collect::<Vec<_>>();
+        assert_eq!(numbers(&s, 0), [3]);
+        assert_eq!(numbers(&s, 1), [1]);
+        assert_eq!(numbers(&s, 2), [2]);
+        assert!(s.lanes[3].is_empty());
         assert_eq!(s.length(48_000), 3 * 48_000);
         let dir = Path::new("/s");
-        let clips = s.engine_clips(dir, 3);
+        let clips = s.engine_clips(dir, 3, 48_000);
         let seg = |c: &Option<Clip>| c.as_ref().unwrap().segments[0].clone();
         assert_eq!(seg(&clips[0]).path, dir.join("take-003/track-01.wav"));
         assert_eq!(seg(&clips[2]).start, 48_000);
+        assert_eq!((seg(&clips[2]).from, seg(&clips[2]).to), (48_000, 144_000));
         assert!(clips[3].is_none());
         // Take 3 is still being written: track 1 has nothing to play yet.
-        assert!(s.engine_clips(dir, 2)[0].is_none());
-        // Going back to an older recording; a take that did not record the track is refused.
-        s.clips[0] = Some(1);
-        s.clips[1] = Some(2);
-        s.complete_clips();
-        assert_eq!(&s.clips[..2], &[Some(1), None]);
+        assert!(s.engine_clips(dir, 2, 48_000)[0].is_none());
+        // A second block later on the track, moved by the user: both play.
+        s.add_region(
+            0,
+            Region {
+                take: 1,
+                offset: 200_000,
+                trim: None,
+            },
+        );
+        let c = s.engine_clips(dir, 3, 48_000)[0].clone().unwrap();
+        let got: Vec<_> = c.segments.iter().map(|g| (g.start, g.from, g.to)).collect();
+        assert_eq!(got, [(0, 0, 96_000), (200_000, 200_000, 296_000)]);
+        // A punch-in on top replaces only its range.
+        s.takes.push(take(4, vec![1], 20_000));
+        s.add_region(
+            0,
+            Region {
+                take: 4,
+                offset: 20_000,
+                trim: Some((10_000, 40_000)),
+            },
+        );
+        let c = s.engine_clips(dir, 4, 48_000)[0].clone().unwrap();
+        let got: Vec<_> = c.segments.iter().map(|g| (g.from, g.to)).collect();
+        assert_eq!(
+            got,
+            [
+                (0, 30_000),
+                (30_000, 60_000),
+                (60_000, 96_000),
+                (200_000, 296_000)
+            ]
+        );
+        // Blocks of takes that did not record the track are dropped.
+        s.lanes[1].push(Region {
+            take: 2,
+            offset: 0,
+            trim: None,
+        });
+        s.complete_lanes();
+        assert_eq!(numbers(&s, 1), [1]);
         // Clearing keeps the inputs only.
         let c = s.cleared();
-        assert!(c.takes.is_empty() && c.clips == [None; TRACKS]);
+        assert!(c.takes.is_empty() && c.lanes.iter().all(Vec::is_empty));
         assert_eq!((c.local.len(), c.network.len()), (2, 4));
         assert_eq!(c.mix.len(), TRACKS);
-        // Take 4 punched track 1 in over take 1: both play, take 4 in its range.
-        s.takes.push(Take {
-            punch: Some(Punch {
-                from: 30_000,
-                to: 60_000,
-                over: vec![Some(1)],
-            }),
-            ..take(4, vec![1], 20_000)
-        });
-        s.clips[0] = Some(4);
+    }
+
+    #[test]
+    fn older_files_with_clips_and_punch_ins_become_blocks() {
+        let json = r#"{"takes":[
+            {"number":1,"seconds":2.0,"tracks":[1],"start":0},
+            {"number":2,"seconds":2.0,"tracks":[1],"start":0,
+             "punch":{"from":30000,"to":60000,"over":[1]}}],
+            "clips":[2,null]}"#;
+        let mut s: Session = serde_json::from_str(json).unwrap();
+        s.complete_lanes();
         assert_eq!(
-            s.layers(0).iter().map(|t| t.number).collect::<Vec<_>>(),
-            [1, 4]
+            s.lanes[0],
+            [
+                Region {
+                    take: 1,
+                    offset: 0,
+                    trim: None
+                },
+                Region {
+                    take: 2,
+                    offset: 0,
+                    trim: Some((30_000, 60_000))
+                }
+            ]
         );
-        let c = s.engine_clips(dir, 4)[0].clone().unwrap();
-        let got: Vec<_> = c.segments.iter().map(|g| (g.from, g.to)).collect();
-        assert_eq!(got, [(0, 30_000), (30_000, 60_000), (60_000, u64::MAX)]);
-        assert_eq!(c.segments[1].path, dir.join("take-004/track-01.wav"));
-        // Until take 4 is written, take 1 plays alone.
-        assert_eq!(s.engine_clips(dir, 3)[0].clone().unwrap().segments.len(), 1);
+        assert!(!serde_json::to_string(&s).unwrap().contains("\"clips\""));
     }
 }

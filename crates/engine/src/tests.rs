@@ -993,3 +993,14 @@ fn armed_tracks_hear_their_recording_around_the_punch_in() {
         }
     });
 }
+
+#[test]
+fn reads_peaks_for_drawing() {
+    let dir = temp_dir("peaks");
+    let x: Vec<f32> = (0..1000)
+        .map(|k| if k == 450 { -0.8 } else { 0.1 })
+        .collect();
+    write_wav(&dir.join("p.wav"), &x);
+    let p = read_peaks(&dir.join("p.wav"), 256).unwrap();
+    assert_eq!(p, [0.1, 0.8, 0.1, 0.1]);
+}

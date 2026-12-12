@@ -31,7 +31,7 @@ pub use mix::{
 };
 
 use dsp::{ReverbSettings, ReverbUnit};
-pub use reader::Reader;
+pub use reader::{Reader, read_peaks};
 pub use writer::{Writer, take_dir, track_file};
 
 /// Number of tracks.

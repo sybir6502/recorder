@@ -215,7 +215,7 @@ fn main() -> Result<()> {
     threads.push(writer.spawn(stop.clone())?);
     threads.push(reader.spawn(stop.clone())?);
     let playable = session.takes.iter().map(|t| t.number).max().unwrap_or(0);
-    control.set_clips(&session.engine_clips(&args.session, playable));
+    control.set_clips(&session.engine_clips(&args.session, playable, sample_rate));
 
     let mut last: Option<(u32, u64)> = None; // frame time and length of the previous cycle
     let mut clock = 0u64; // JACK frame time extended to 64 bits: the monitor mixes' clock
