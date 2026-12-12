@@ -78,8 +78,14 @@ np. `lanbridge --send 192.168.1.20:9502 --inputs 2`. Przypisanie zmienisz w `ses
 
 Okno:
 
-- **Na górze**: przycisk nagrywania (albo spacja), czas, stan wejść sieciowych i ostrzeżenia.
+- **Na górze**: transport - ⏮ (na początek), ▶/■ (odtwarzanie, spacja), Nagrywaj (R),
+  zegar utworu; pod spodem suwak osi czasu (przeciągnięcie przewija); stan wejść
+  sieciowych i ostrzeżenia. Nagrywaj w stopie zaczyna od bieżącego miejsca i od razu
+  odtwarza to, co już nagrane - tak się dogrywa kolejne ścieżki. Ścieżka z nagraniem
+  gra je, uzbrojona słychać na żywo.
 - **Konsola**: pasek na ścieżkę:
+  - pod nazwą bieżące nagranie ścieżki („nagranie 3”); kliknięcie pozwala wybrać
+    starsze podejście albo „bez nagrania”;
   - przycisk ● uzbraja ścieżkę do nagrywania;
   - pasek pod nim to poziom nagrywanego sygnału z lampką przesterowania;
   - wzmocnienie wejściowe i odwrócenie fazy (Ø);

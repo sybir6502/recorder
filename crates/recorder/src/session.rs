@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use engine::{Effects, FADER_MIN_DB, FX_BUSES, Master, Strip, TRACKS, fader_gain};
+use engine::{Clip, Effects, FADER_MIN_DB, FX_BUSES, Master, Strip, TRACKS, fader_gain};
 use serde::{Deserialize, Serialize};
 
 pub const FILE: &str = "session.json";
@@ -35,6 +35,9 @@ pub struct Take {
     pub seconds: f64,
     /// Recorded tracks, 1-16.
     pub tracks: Vec<usize>,
+    /// Where the take starts on the timeline, frames.
+    #[serde(default)]
+    pub start: u64,
 }
 
 /// The engineer's corrections to a musician's monitor mix (the network input on `port`).
@@ -62,6 +65,10 @@ pub struct Session {
     pub buffer_ms: f64,
     #[serde(default)]
     pub takes: Vec<Take>,
+    /// Per track 1-16: the take whose recording it plays (`null`: none). Missing: each
+    /// track plays its latest recording.
+    #[serde(default)]
+    pub clips: Vec<Option<u32>>,
     /// Mixer settings of tracks 1-16 (missing: stereo network pairs panned apart).
     #[serde(default)]
     pub mix: Vec<Strip>,
@@ -98,6 +105,7 @@ impl Default for Session {
                 .collect(),
             buffer_ms: default_buffer_ms(),
             takes: Vec::new(),
+            clips: Vec::new(),
             mix: Vec::new(),
             master: Master::default(),
             effects: Effects::default(),
@@ -127,6 +135,7 @@ impl Session {
             let mut s = s;
             s.validate().with_context(|| format!("błąd w {path:?}"))?;
             s.complete_mix();
+            s.complete_clips();
             Ok((s, false))
         } else {
             std::fs::create_dir_all(dir).with_context(|| format!("{dir:?}"))?;
@@ -151,6 +160,58 @@ impl Session {
             });
         }
         self.mix.truncate(TRACKS);
+    }
+
+    /// Gives every track its recording: older session files (without `clips`) play each
+    /// track's latest take; unknown take numbers are dropped.
+    pub fn complete_clips(&mut self) {
+        while self.clips.len() < TRACKS {
+            let track = self.clips.len();
+            let latest = self.track_takes(track).map(|t| t.number).max();
+            self.clips.push(latest);
+        }
+        self.clips.truncate(TRACKS);
+        for track in 0..TRACKS {
+            if self.clip(track).is_none() {
+                self.clips[track] = None;
+            }
+        }
+    }
+
+    /// Takes that recorded `track` (0-based), oldest first.
+    pub fn track_takes(&self, track: usize) -> impl Iterator<Item = &Take> {
+        self.takes
+            .iter()
+            .filter(move |t| t.tracks.contains(&(track + 1)))
+    }
+
+    /// The take `track` (0-based) plays, if any.
+    pub fn clip(&self, track: usize) -> Option<&Take> {
+        let number = self.clips.get(track).copied().flatten()?;
+        self.track_takes(track).find(|t| t.number == number)
+    }
+
+    /// The tracks' recordings for the engine, from takes numbered up to `playable`
+    /// (later ones may still be being written).
+    pub fn engine_clips(&self, dir: &Path, playable: u32) -> Vec<Option<Clip>> {
+        (0..TRACKS)
+            .map(|track| {
+                let take = self.clip(track).filter(|t| t.number <= playable)?;
+                Some(Clip {
+                    path: engine::track_file(&engine::take_dir(dir, take.number), track),
+                    start: take.start,
+                })
+            })
+            .collect()
+    }
+
+    /// End of the last recording on the timeline, frames.
+    pub fn length(&self, sample_rate: u32) -> u64 {
+        (0..TRACKS)
+            .filter_map(|t| self.clip(t))
+            .map(|t| t.start + (t.seconds * sample_rate as f64) as u64)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Tracks fed by network input `net` (0-based).
@@ -393,7 +454,9 @@ mod tests {
             number: 1,
             seconds: 12.5,
             tracks: vec![1, 3],
+            start: 0,
         });
+        s.complete_clips();
         s.save(&dir).unwrap();
         let (again, created) = Session::open(&dir).unwrap();
         assert!(!created);
@@ -451,5 +514,43 @@ mod tests {
         assert_eq!(s.monitors[0].sends, vec![None; 0]);
         s.set_return_db(0, engine::DELAY, None);
         assert!(s.monitors.is_empty());
+    }
+
+    #[test]
+    fn tracks_play_their_chosen_recordings_on_the_timeline() {
+        let take = |number, tracks: Vec<usize>, start| Take {
+            number,
+            seconds: 2.0,
+            tracks,
+            start,
+        };
+        let mut s = Session {
+            takes: vec![
+                take(1, vec![1, 2], 0),
+                take(2, vec![3], 48_000),
+                take(3, vec![1], 0),
+            ],
+            ..Session::default()
+        };
+        // An older file without `clips`: every track plays its latest recording.
+        s.clips.clear();
+        s.complete_clips();
+        assert_eq!(&s.clips[..4], &[Some(3), Some(1), Some(2), None]);
+        assert_eq!(s.length(48_000), 3 * 48_000);
+        let dir = Path::new("/s");
+        let clips = s.engine_clips(dir, 3);
+        assert_eq!(
+            clips[0].as_ref().unwrap().path,
+            dir.join("take-003/track-01.wav")
+        );
+        assert_eq!(clips[2].as_ref().unwrap().start, 48_000);
+        assert!(clips[3].is_none());
+        // Take 3 is still being written: track 1 has nothing to play yet.
+        assert!(s.engine_clips(dir, 2)[0].is_none());
+        // Going back to an older recording; a take that did not record the track is refused.
+        s.clips[0] = Some(1);
+        s.clips[1] = Some(2);
+        s.complete_clips();
+        assert_eq!(&s.clips[..2], &[Some(1), None]);
     }
 }

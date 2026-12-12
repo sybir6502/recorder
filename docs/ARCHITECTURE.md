@@ -190,5 +190,22 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
      pozostaje suche.
    - 5d. Wstawki (`dsp`, od razu dla loopera): chorus, flanger, phaser, tremolo, overdrive.
 6. Integracja z looperem (tempo i transport z recordera, pętle na osobnych ścieżkach).
-7. Magnetofon w pełni: bezstratne uzupełnianie nagrań (NACK), odtwarzanie i dogrywanie,
-   punch-in, eksport.
+7. Magnetofon w pełni: odtwarzanie i dogrywanie, punch-in, eksport, bezstratne
+   uzupełnianie nagrań (NACK). Decyzje: jedna oś czasu („jak magnetofon”); każda ścieżka
+   ma bieżące nagranie (domyślnie ostatnie), starsze podejścia zostają na dysku i można
+   je wybrać; odsłuch automatyczny - przy odtwarzaniu ścieżka z nagraniem gra je,
+   uzbrojona słychać na żywo, w stopie wszystko na żywo.
+   - 7a. Odtwarzanie i dogrywanie: `engine::Reader` (osobny wątek) czyta pliki WAV
+     bieżących nagrań i podaje je kolejkami `rtrb` (2 s na ścieżkę); przewinięcie to
+     uzgadnianie z numerem generacji (wątek audio opróżnia kolejki, czytnik wypełnia od
+     nowej pozycji, start po 0,25 s zapasu). Nagrywanie podczas odtwarzania zaczyna nowe
+     podejście w bieżącej pozycji (`Take.start` w sesji); numeracja podejść ciągnie się
+     przez kolejne uruchomienia.
+     ✅ Testy: odtwarzanie co do próbki (też po przewinięciu), dogrywanie od miejsca
+     startu, numeracja. W pętli lokalnej przez `lanbridge` dograne nagranie pokrywa się
+     ze źródłem z dokładnością do 42 próbek (< 1 ms, korelacja 0,997); odchyłka powoli
+     rośnie w trakcie podejścia, bo regulatory buforów odbioru po obu stronach dociągają
+     wypełnienie do celu, a kompensacja jest mierzona na starcie.
+   - 7b. Punch-in/out: nagrywanie fragmentu w zaznaczonym zakresie.
+   - 7c. Eksport miksu do pliku.
+   - 7d. NACK: bezstratne uzupełnianie nagrań z sieci.

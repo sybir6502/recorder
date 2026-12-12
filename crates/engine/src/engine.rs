@@ -1,14 +1,103 @@
 //! Audio-thread side: commands, mixer, meters and feeding the writer.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 use crate::mix::{Buses, FX_BUSES, FxSet, MONITORS, MasterState, ReturnState, StripState};
 use crate::{Command, Config, GAP_MAX, Msg, Status, TRACKS, gap_marker, note};
-use crate::{ReverbUnit, Swap};
+use crate::{PlayShared, ReverbUnit, Seek, Swap};
 
 /// Longest piece of a host block processed at once.
 const CHUNK: usize = 8192;
+/// Playback queued per track before the transport moves, seconds.
+const PREFILL_S: f32 = 0.25;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Transport {
+    Stopped,
+    /// Waiting for the reader: first its acknowledgement of the seek, then enough
+    /// samples. `record`: a take starts once playback runs.
+    Cueing {
+        record: bool,
+        acked: bool,
+    },
+    Playing,
+}
+
+/// The audio thread's end of playback (see [`crate::Reader`]).
+pub(crate) struct Playback {
+    shared: Arc<PlayShared>,
+    seeks: rtrb::Producer<Seek>,
+    rings: Vec<rtrb::Consumer<f32>>,
+    generation: u32,
+    /// A seek that did not fit in the queue yet.
+    pending: Option<Seek>,
+    /// Tracks the reader plays (bit per track).
+    mask: u32,
+    state: Transport,
+}
+
+impl Playback {
+    pub fn new(
+        shared: Arc<PlayShared>,
+        seeks: rtrb::Producer<Seek>,
+        rings: Vec<rtrb::Consumer<f32>>,
+    ) -> Playback {
+        Playback {
+            shared,
+            seeks,
+            rings,
+            generation: 0,
+            pending: None,
+            mask: 0,
+            state: Transport::Stopped,
+        }
+    }
+
+    fn request(&mut self, pos: Option<u64>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = Some(Seek {
+            generation: self.generation,
+            pos,
+        });
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        if let Some(s) = self.pending
+            && self.seeks.push(s).is_ok()
+        {
+            self.pending = None;
+        }
+    }
+
+    fn plays(&self, track: usize) -> bool {
+        self.state == Transport::Playing && self.mask & (1 << track) != 0
+    }
+
+    /// Reads a track's next samples into `out`; returns how many were missing.
+    fn read(&mut self, track: usize, out: &mut [f32]) -> usize {
+        let ring = &mut self.rings[track];
+        let n = ring.slots().min(out.len());
+        if let Ok(chunk) = ring.read_chunk(n) {
+            let (a, b) = chunk.as_slices();
+            out[..a.len()].copy_from_slice(a);
+            out[a.len()..n].copy_from_slice(b);
+            chunk.commit_all();
+        }
+        out[n..].fill(0.0);
+        out.len() - n
+    }
+
+    /// Drops a track's next `n` samples (it plays its input instead).
+    fn skip(&mut self, track: usize, n: usize) {
+        let ring = &mut self.rings[track];
+        let n = ring.slots().min(n);
+        if let Ok(chunk) = ring.read_chunk(n) {
+            chunk.commit_all();
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct Track {
@@ -54,6 +143,10 @@ pub struct Engine {
     /// New reverbs from the UI, and old ones going back to be dropped there.
     reverbs: rtrb::Consumer<Swap>,
     trash: rtrb::Producer<Box<ReverbUnit>>,
+    play: Playback,
+    /// Transport position, frames on the timeline.
+    position: u64,
+    prefill: usize,
 }
 
 impl Engine {
@@ -63,9 +156,10 @@ impl Engine {
         msgs: rtrb::Producer<Msg>,
         rings: Vec<rtrb::Producer<f32>>,
         status: Arc<Status>,
-        reverbs: rtrb::Consumer<Swap>,
-        trash: rtrb::Producer<Box<ReverbUnit>>,
+        (reverbs, trash): (rtrb::Consumer<Swap>, rtrb::Producer<Box<ReverbUnit>>),
+        play: Playback,
     ) -> Engine {
+        status.take.store(cfg.first_take.max(1) - 1, Relaxed);
         Engine {
             commands,
             msgs,
@@ -75,7 +169,7 @@ impl Engine {
             latency: vec![0; cfg.inputs],
             clock: 0,
             recording: false,
-            take: 0,
+            take: cfg.first_take.max(1) - 1,
             take_start: 0,
             block: vec![0.0; CHUNK],
             strips: (0..TRACKS)
@@ -92,6 +186,9 @@ impl Engine {
                 .collect(),
             reverbs,
             trash,
+            play,
+            position: 0,
+            prefill: (PREFILL_S * cfg.sample_rate as f32) as usize,
         }
     }
 
@@ -117,8 +214,35 @@ impl Engine {
             Command::Latency { input, frames } if input < self.latency.len() => {
                 self.latency[input] = frames;
             }
-            Command::Record => self.start_take(),
-            Command::Stop => self.stop_take(),
+            Command::Record => match self.play.state {
+                _ if !self.can_start_take() => {}
+                Transport::Playing => self.start_take(),
+                Transport::Stopped => self.cue(true),
+                Transport::Cueing { acked, .. } => {
+                    self.play.state = Transport::Cueing {
+                        record: true,
+                        acked,
+                    }
+                }
+            },
+            Command::Play if self.play.state == Transport::Stopped => self.cue(false),
+            Command::Stop => {
+                self.stop_take();
+                if self.play.state != Transport::Stopped {
+                    self.play.request(None);
+                    self.play.state = Transport::Stopped;
+                    self.status.playing.store(false, Relaxed);
+                }
+            }
+            Command::Locate(pos) => {
+                self.stop_take();
+                self.position = pos;
+                self.status.timeline.store(pos, Relaxed);
+                if self.play.state != Transport::Stopped {
+                    self.status.playing.store(false, Relaxed);
+                    self.cue(false);
+                }
+            }
             Command::Strip { track, strip } if track < TRACKS => {
                 self.strips[track].set(&strip);
                 let soloing = self.strips.iter().any(|s| s.settings.solo);
@@ -149,8 +273,70 @@ impl Engine {
         }
     }
 
+    fn can_start_take(&self) -> bool {
+        !self.recording && self.tracks.iter().all(|t| t.rec.is_none())
+    }
+
+    /// Starts playback from the current position (once the reader is ready).
+    fn cue(&mut self, record: bool) {
+        self.play.request(Some(self.position));
+        if !self.play.shared.has_clips.load(Relaxed) {
+            // Nothing to play: no need to wait for the reader.
+            self.play.mask = 0;
+            self.start_playing(record);
+            return;
+        }
+        self.play.state = Transport::Cueing {
+            record,
+            acked: false,
+        };
+    }
+
+    fn start_playing(&mut self, record: bool) {
+        self.play.state = Transport::Playing;
+        self.status.playing.store(true, Relaxed);
+        if record {
+            self.start_take();
+        }
+    }
+
+    /// Advances cueing: takes the reader's acknowledgement, empties the queues of stale
+    /// samples, and starts playing once every played track has enough queued.
+    fn advance_cue(&mut self) {
+        self.play.flush();
+        let Transport::Cueing { record, acked } = self.play.state else {
+            return;
+        };
+        let shared = self.play.shared.clone();
+        if !acked {
+            if self.play.pending.is_some() || shared.seek_ack.load(Acquire) != self.play.generation
+            {
+                return;
+            }
+            for ring in self.play.rings.iter_mut() {
+                if let Ok(chunk) = ring.read_chunk(ring.slots()) {
+                    chunk.commit_all();
+                }
+            }
+            self.play.mask = shared.mask.load(Acquire);
+            shared.drained.store(self.play.generation, Release);
+            self.play.state = Transport::Cueing {
+                record,
+                acked: true,
+            };
+            return;
+        }
+        let ready = self.play.rings.iter().enumerate().all(|(t, ring)| {
+            self.play.mask & (1 << t) == 0
+                || ring.slots() >= self.prefill.min(ring.buffer().capacity())
+        });
+        if ready {
+            self.start_playing(record);
+        }
+    }
+
     fn start_take(&mut self) {
-        if self.recording || self.tracks.iter().any(|t| t.rec.is_some()) {
+        if !self.can_start_take() {
             return;
         }
         let mut mask = 0u32;
@@ -178,6 +364,7 @@ impl Engine {
             }
         }
         self.status.take.store(take, Relaxed);
+        self.status.take_start.store(self.position, Relaxed);
         self.status.position.store(0, Relaxed);
         self.status.recording.store(true, Relaxed);
     }
@@ -218,6 +405,7 @@ impl Engine {
             self.apply(c);
         }
         self.take_reverbs();
+        self.advance_cue();
         for o in outs.iter_mut() {
             o[..frames].fill(0.0);
         }
@@ -239,6 +427,10 @@ impl Engine {
             done += n;
         }
         self.clock += frames as u64;
+        if self.play.state == Transport::Playing {
+            self.position += frames as u64;
+            self.status.timeline.store(self.position, Relaxed);
+        }
         if self.recording {
             self.status
                 .position
@@ -320,27 +512,43 @@ impl Engine {
 
     fn track_block(&mut self, track: usize, inputs: &[&[f32]], at: usize, n: usize, mon: bool) {
         let t = self.tracks[track];
+        // While playing, a track with a clip plays it, unless it is armed: then it hears
+        // its input and its clip's samples are dropped to stay in step.
+        let clip = self.play.plays(track);
+        if clip && t.armed {
+            self.play.skip(track, n);
+        }
+        let from_clip = clip && !t.armed;
         let src = t
             .input
             .and_then(|i| inputs.get(i))
             .and_then(|x| x.get(at..at + n));
         let block = &mut self.block[..n];
-        match src {
-            Some(x) => {
-                let mut peak = 0.0f32;
-                for (d, &s) in block.iter_mut().zip(x) {
-                    *d = if s.is_finite() { s } else { 0.0 };
-                    peak = peak.max(d.abs());
-                }
-                self.status.note_peak(track, peak);
+        if from_clip {
+            let missing = self.play.read(track, block);
+            if missing > 0 {
+                self.status
+                    .play_underruns
+                    .fetch_add(missing as u64, Relaxed);
             }
-            None if t.rec.is_some() => block.fill(0.0),
-            None => return,
+        } else if let Some(x) = src {
+            for (d, &s) in block.iter_mut().zip(x) {
+                *d = if s.is_finite() { s } else { 0.0 };
+            }
+        } else if t.rec.is_some() {
+            block.fill(0.0);
+        } else {
+            return;
+        }
+        let audible = from_clip || src.is_some();
+        if audible {
+            let peak = block.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+            self.status.note_peak(track, peak);
         }
         if let Some(r) = t.rec {
             self.record(track, r, n);
         }
-        if src.is_some() {
+        if audible {
             // Recording took the dry signal; now the block becomes the mix.
             let peak = self.strips[track].mix(&mut self.block, &mut self.buses, n, mon);
             note(&self.status.post_peaks[track], peak);

@@ -200,6 +200,7 @@ impl Writer {
             self.takes[i].1 &= !(1 << track);
             if self.takes[i].1 == 0 {
                 self.takes.remove(i);
+                self.status.last_take_written.fetch_max(part.take, Relaxed);
                 self.status.takes_written.fetch_add(1, Relaxed);
             }
         }
