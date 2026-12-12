@@ -84,18 +84,46 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
 - Szyny efektów (pogłos, echo) i miks główny z korektorem i limiterem. Powroty efektów
   (suwak, wyciszenie; solo ich nie wycisza) idą do sumy i do miksów odsłuchowych.
   Miks główny i odsłuchy mają osobne efekty: solo realizatora zmienia tylko jego pogłos.
-- Efekty (`crates/dsp`, wspólne z looperem): echo/delay (też ping-pong), chorus, flanger,
-  phaser, tremolo, overdrive, kompresor, bramka, pogłos.
+- Efekty (`crates/dsp`, wspólne z looperem): echo/delay (też ping-pong), kompresor,
+  bramka, pogłos; planowane (5d): chorus, flanger, phaser, tremolo, overdrive.
+
+## Magnetofon i oś czasu
+
+- **Transport**: stop, odtwarzanie, nagrywanie, przewijanie (`Command::Play`, `Record`,
+  `Stop`, `Locate`). Odsłuch jak w magnetofonie (auto-input): przy odtwarzaniu ścieżki
+  grają swoje nagrania, wejście na żywo słychać w stopie i na nagrywanych ścieżkach.
+- **Odtwarzanie**: `engine::Reader` w osobnym wątku czyta pliki WAV i podaje je kolejkami
+  `rtrb` (2 s na ścieżkę); wątek audio nie dotyka dysku. Przewinięcie to uzgadnianie
+  z numerem generacji, więc nigdy nie zagrają stare próbki; start po 0,25 s zapasu.
+- **Nagranie ścieżki dla silnika** (`engine::Clip`): lista odcinków plików (`Segment`:
+  plik, położenie jego pierwszej ramki - może być przed 0:00 - i zakres, w którym gra).
+  `Clip::overlay` kładzie odcinek na wierzch i wycina to, co pod nim; na styku odcinków
+  przejście równej mocy przez 256 próbek (`CROSSFADE`), z użyciem dźwięku pliku za
+  granicą.
+- **Oś czasu w sesji** (`session.json`): `lanes` - na ścieżkę lista bloków `Region`
+  (podejście, położenie pierwszej ramki pliku, opcjonalny zakres `trim`, opcjonalna
+  ścieżka pliku `source` dla bloku wklejonego na inną ścieżkę), od dołu; nowszy przykrywa
+  starszy. Edycja zmienia tylko bloki - pliki `take-NNN/track-NN.wav` zostają nietknięte,
+  więc wszystko da się cofnąć (np. przeciągając krawędź z powrotem albo wstawiając
+  podejście jeszcze raz). Kolejne kawałki tego samego nagrania (podzielony blok) idą
+  do silnika jako jeden odcinek, bez przejścia. `labels`: etykiety (ścieżka, położenie,
+  tekst), niezależne od bloków. `punch`: zakres wstawki. Starsze pliki sesji (`clips`)
+  zamieniają się w bloki przy otwarciu.
+- **Wstawka** (punch-in): nagrywanie rusza 2 s przed zakresem i kończy 0,5 s po nim;
+  powstaje blok z zakresem `trim` na wierzchu, a plik ma zapas na przejścia.
+- **Widok** (`recorder/src/gui/timeline.rs`): fala ze szczytów co 32 próbki
+  (`engine::read_peaks`, czytane w tle), powiększenie do 4 ramek na piksel. Zmiana osi
+  w trakcie odtwarzania przeładowuje nagrania i gra dalej od tego samego miejsca.
 
 ## Crate'y
 
 | Crate | Rola | Stan |
 |---|---|---|
-| `crates/netaudio` | protokół: pakiety, nadajnik, odbiornik z buforem i dopasowaniem zegara, historia odtwarzania; bez JACK | etap 1 |
-| `crates/lanbridge` | mostek JACK ↔ sieć: dowolny program jako węzeł | etap 1 |
-| `crates/dsp` | korektor, limiter, rampy, bramka (z loopera), później efekty; bez JACK | etap 3 |
-| `crates/engine` | ścieżki, magnetofon, mikser, odsłuchy, transport; bez JACK, testy offline | etap 2 |
-| `crates/recorder` | aplikacja: JACK, odbiorniki sieciowe, sesje, okno (egui): transport, konsola, korektor | etap 3 |
+| `crates/netaudio` | protokół: pakiety, nadajnik, odbiornik z buforem i dopasowaniem zegara, historia odtwarzania; bez JACK | etap 4 |
+| `crates/lanbridge` | mostek JACK ↔ sieć: dowolny program jako węzeł | etap 4 |
+| `crates/dsp` | korektor, limiter, rampy, bramka, kompresor, echo, pogłos (`fundsp`); bez JACK | etap 5 |
+| `crates/engine` | ścieżki, nagrywanie, odtwarzanie (czytnik), wstawki, mikser, efekty, odsłuchy, transport; bez JACK, testy offline | etap 7 |
+| `crates/recorder` | aplikacja: JACK, odbiorniki sieciowe, sesje, okno (egui): transport, wstawka, konsola, korektor, efekty, oś czasu z edycją i etykietami | etap 7 |
 
 ## Etapy
 
@@ -194,7 +222,7 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
    uzupełnianie nagrań (NACK). Decyzje: jedna oś czasu („jak magnetofon”); nagrania ścieżki
    to bloki na osi (od 7c; wcześniej jedno bieżące nagranie), starsze podejścia zostają
    na dysku i można je wstawić z powrotem; odsłuch automatyczny jak w magnetofonie (auto-input) - przy odtwarzaniu
-   ścieżka z nagraniem gra je (także uzbrojona), nagrywana ścieżka słychać na żywo,
+   ścieżka z nagraniem gra je (także uzbrojona), nagrywaną ścieżkę słychać na żywo,
    w stopie wszystko na żywo. (Pierwsza wersja dawała uzbrojonym ścieżkom wejście już
    przy odtwarzaniu - w próbie wyglądało to, jakby odtwarzanie nie działało.)
    - 7a. Odtwarzanie i dogrywanie: `engine::Reader` (osobny wątek) czyta pliki WAV
@@ -219,32 +247,24 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
      ✅ Testy: składanie warstw, zachowanie mocy w przejściach, odtwarzanie wstawki
      z przejściami i odsłuch wokół zakresu co do próbki; w oknie: zapis wstawki,
      samoczynny stop, pasek zakresu na osi czasu.
-   - 7c. Oś czasu z blokami (wstępna edycja). Decyzje: wiersz na ścieżkę, każde
-     nagrywanie dodaje bloki na nagrywanych ścieżkach; przeciąganie przesuwa pojedynczy
-     blok, z Shift całe podejście. W sesji `lanes`: na ścieżkę lista bloków `Region`
-     (podejście, położenie pierwszej ramki pliku, opcjonalny zakres - wstawka), od dołu;
-     nowszy przykrywa starszy (`Clip::overlay`, te same przejścia co we wstawce).
-     Starsze pliki sesji (`clips`, łańcuchy wstawek) zamieniają się w bloki przy
-     otwarciu. Zmiana w trakcie odtwarzania przeładowuje nagrania i gra dalej od tego
-     samego miejsca. Przebiegi fali (`engine::read_peaks`, szczyt co 256 próbek) czytane
-     w tle przy pierwszym rysowaniu.
-     ✅ Testy: bloki obok siebie, przesunięty blok, wstawka na wierzchu, odrzucanie bloków
-     nieznanych podejść, zamiana starego formatu; w oknie: nagrania jako bloki z falą,
-     przesunięcie bloku, głowica odtwarzania.
-     Kopiowanie, wklejanie i powielanie bloków (Ctrl+C/V/D): kopia to nowy `Region`
-     tego samego pliku, na innej ścieżce z polem `source` (ścieżka, z której jest plik);
-     wiele bloków (całe podejście) zachowuje ścieżki i odstępy.
-     ✅ Testy: powielenie zaraz za blokiem, wklejenie na inną ścieżkę z jej plikiem,
-     wklejenie całego podejścia; w oknie: zaznaczenie, kopia na innej ścieżce, powielenie.
-     Edycja: podział bloku, wycinanie i przycinanie zaznaczonego fragmentu, przycinanie
-     krawędzi - wszystko przez zakres `trim` bloku, pliki zostają nietknięte. Początek
-     pliku bloku (`Region.offset`, `Segment.start`) może leżeć przed 0:00, gdy gra tylko
-     dalsza część nagrania; przesuwanie ogranicza widoczny początek bloku, nie pliku. Kolejne
-     kawałki tego samego nagrania (podzielony blok) idą do silnika jako jeden odcinek,
-     więc podział nie dodaje przejścia. Powiększenie do 4 ramek na piksel, fala ze
-     szczytów co 32 próbki.
-     ✅ Testy: podział, wycinanie z kilku ścieżek, kopiowanie i przycinanie zakresu,
-     krawędzie w granicach nagrania, scalanie podzielonych kawałków; w oknie: wycięcie,
-     podział, przycięcie krawędzi, wyższy wiersz, zaznaczenie, powiększenie.
+   - 7c. Oś czasu z blokami i wstępna edycja (szczegóły: „Magnetofon i oś czasu”).
+     Decyzje: wiersz na ścieżkę, każde nagrywanie dodaje bloki na nagrywanych
+     ścieżkach; przeciąganie przesuwa pojedynczy blok, z Shift całe podejście; edycja
+     niedestrukcyjna (pliki nagrań zostają nietknięte).
+     - Bloki, przesuwanie, usuwanie z osi i wstawianie podejść z powrotem; przebiegi fali.
+     - Kopiowanie, wklejanie (także na inną ścieżkę) i powielanie bloków (Ctrl+C/V/D).
+     - Podział (S), przycinanie krawędzi, zaznaczanie fragmentu na ścieżkach: przytnij,
+       wytnij, kopiuj, podziel na granicach, ustaw jako zakres wstawki.
+     - Powiększanie do milisekund, wysokość wierszy.
+     - Etykiety tekstowe w miejscu ścieżki.
+     - „Wyczyść…”: sesja od nowa, nagrania do kosza (`gio trash`), numeracja od 1.
+     ✅ Testy: bloki obok siebie i na wierzchu, przesunięcie (też poza początek pliku),
+     kopiowanie i wklejanie na inną ścieżkę, podział bez przejścia, wycinanie
+     i przycinanie zakresu na kilku ścieżkach, krawędzie w granicach nagrania, zamiana
+     starego formatu sesji, etykiety; w oknie: wszystkie operacje i zrzuty widoku
+     (wywołane skryptem).
    - 7d. Eksport miksu do pliku.
    - 7e. NACK: bezstratne uzupełnianie nagrań z sieci.
+8. (Do decyzji po próbie w LAN) Prosty program dla muzyka w osobnym repozytorium, na
+   bazie `netaudio` i okna `lanbridge`: tylko poziom własnego instrumentu i głośność
+   tego, co wraca z recordera.

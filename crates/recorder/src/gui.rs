@@ -179,6 +179,12 @@ struct Gui<'a> {
     quitting: bool,
 }
 
+/// The window icon (X11; on Wayland the desktop uses the icon of `recorder.desktop`).
+fn icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/recorder-256.png"))
+        .unwrap_or_default()
+}
+
 /// Runs the window until it is closed. `latency(i)` is the capture latency of local input
 /// `i`. The session is saved when the window closes.
 pub fn run(
@@ -198,7 +204,8 @@ pub fn run(
             .with_title(title)
             .with_app_id("recorder")
             .with_inner_size([1400.0, 900.0])
-            .with_min_inner_size([900.0, 640.0]),
+            .with_min_inner_size([900.0, 640.0])
+            .with_icon(icon()),
         ..Default::default()
     };
     let before = session.clone();

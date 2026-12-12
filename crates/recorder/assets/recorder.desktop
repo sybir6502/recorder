@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=recorder
+Comment=Wielościeżkowy magnetofon i mikser dla zespołu w sieci LAN
+Icon=recorder
+Exec=pw-jack recorder %f
+Terminal=false
+Categories=AudioVideo;Audio;Recorder;Mixer;
+StartupWMClass=recorder
+NoDisplay=true
