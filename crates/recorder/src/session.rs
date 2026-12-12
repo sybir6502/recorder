@@ -178,6 +178,20 @@ impl Session {
         }
     }
 
+    /// A fresh session with the same inputs: no takes, default mix, effects and
+    /// monitor mixes.
+    pub fn cleared(&self) -> Session {
+        let mut s = Session {
+            local: self.local.clone(),
+            network: self.network.clone(),
+            buffer_ms: self.buffer_ms,
+            mix: Vec::new(),
+            ..Session::default()
+        };
+        s.complete_mix();
+        s
+    }
+
     /// Gives every track mixer settings; new stereo network tracks are panned left/right.
     pub fn complete_mix(&mut self) {
         let mut pans = [0.0f32; TRACKS];
@@ -613,6 +627,11 @@ mod tests {
         s.clips[1] = Some(2);
         s.complete_clips();
         assert_eq!(&s.clips[..2], &[Some(1), None]);
+        // Clearing keeps the inputs only.
+        let c = s.cleared();
+        assert!(c.takes.is_empty() && c.clips == [None; TRACKS]);
+        assert_eq!((c.local.len(), c.network.len()), (2, 4));
+        assert_eq!(c.mix.len(), TRACKS);
         // Take 4 punched track 1 in over take 1: both play, take 4 in its range.
         s.takes.push(Take {
             punch: Some(Punch {

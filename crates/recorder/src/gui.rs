@@ -143,6 +143,10 @@ struct Gui<'a> {
     playable_base: u32,
     /// Latest complete take the engine's clips were built with.
     written_seen: u32,
+    /// Last take recorded in this run (0: none).
+    last_recorded: u32,
+    /// The "clear the session?" dialog is open.
+    confirm_clear: bool,
     /// The tracks' recordings changed: hand them to the engine again.
     clips_dirty: bool,
     /// Position being dragged on the timeline bar, seconds.
@@ -222,6 +226,8 @@ pub fn run(
                 take: None,
                 playable_base,
                 written_seen: 0,
+                last_recorded: 0,
+                confirm_clear: false,
                 clips_dirty: false,
                 seek: None,
                 message,
@@ -351,6 +357,7 @@ impl Gui<'_> {
                 // The take ended: remember it in the session.
                 let seconds = status.position.load(Relaxed) as f64 / self.view.sample_rate as f64;
                 let number = t.number;
+                self.last_recorded = number;
                 let tracks = t.tracks.clone();
                 let start = status.take_start.load(Relaxed);
                 let end = start + status.position.load(Relaxed);
@@ -530,6 +537,97 @@ impl Gui<'_> {
             self.session.master = master;
             self.control.send(Command::Master(master));
             self.dirty.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Starts the session over: the takes go to the trash, the mix, effects and monitor
+    /// mixes back to their defaults; the inputs stay.
+    fn clear_session(&mut self) {
+        let status = self.control.status.clone();
+        if self.take.is_some() || self.recording() {
+            self.message = "Najpierw zatrzymaj nagrywanie".into();
+            return;
+        }
+        if status.last_take_written.load(Relaxed) < self.last_recorded {
+            self.message = "Poczekaj chwilę, nagranie jeszcze zapisuje się na dysk".into();
+            return;
+        }
+        self.control.send(Command::Stop);
+        // Every take directory, also ones the session does not list (e.g. after a crash).
+        let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(self.dir)
+            .map(|d| {
+                d.filter_map(|e| e.ok())
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("take-"))
+                    .map(|e| e.path())
+                    .collect()
+            })
+            .unwrap_or_default();
+        dirs.sort();
+        if !dirs.is_empty() {
+            let trashed = std::process::Command::new("gio")
+                .arg("trash")
+                .args(&dirs)
+                .status();
+            if !trashed.is_ok_and(|s| s.success()) {
+                self.message =
+                    "Nie udało się przenieść nagrań do kosza - sesja została bez zmian".into();
+                return;
+            }
+        }
+        *self.session = self.session.cleared();
+        for (track, &strip) in self.session.mix.iter().enumerate() {
+            self.control.send(Command::Strip { track, strip });
+        }
+        self.control.send(Command::Master(self.session.master));
+        self.control.send(Command::Punch(None));
+        self.control.send(Command::NextTake(1));
+        self.control.send(Command::Locate(0));
+        self.fx_pending = true;
+        for i in 0..self.nodes.len() {
+            self.send_monitor(i);
+        }
+        status.last_take_written.store(0, Relaxed);
+        self.playable_base = 0;
+        self.written_seen = 0;
+        self.last_recorded = 0;
+        self.clips_dirty = true;
+        self.dirty = None;
+        self.message = match self.session.save(self.dir) {
+            Ok(()) if dirs.is_empty() => "Sesja wyczyszczona".into(),
+            Ok(()) => format!("Sesja wyczyszczona - nagrania ({}) są w koszu", dirs.len()),
+            Err(e) => format!("Błąd zapisu sesji: {e}"),
+        };
+    }
+
+    /// The confirmation for [`App::clear_session`].
+    fn clear_dialog(&mut self, ctx: &egui::Context) {
+        if !self.confirm_clear {
+            return;
+        }
+        let takes = self.session.takes.len();
+        let modal = egui::Modal::new(egui::Id::unique("clear-session")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("Wyczyścić sesję?");
+            ui.add_space(6.0);
+            ui.label(format!(
+                "Wszystkie nagrania (podejść: {takes}) trafią do kosza, a miks, efekty, \
+                 odsłuchy muzyków i zakres wstawki wrócą do ustawień domyślnych. \
+                 Przypisanie wejść zostaje."
+            ));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let clear = egui::Button::new(RichText::new("Wyczyść").strong()).fill(DARK_RED);
+                if ui.add(clear).clicked() {
+                    self.confirm_clear = false;
+                    self.clear_session();
+                }
+                if ui.button("Anuluj").clicked() {
+                    self.confirm_clear = false;
+                }
+            });
+        });
+        if modal.should_close() {
+            self.confirm_clear = false;
         }
     }
 
@@ -722,15 +820,23 @@ impl Gui<'_> {
                 } else {
                     ui.label(format!("podejść: {}", self.session.takes.len()));
                 }
-                ui.label(
-                    RichText::new(format!(
-                        "{}  ·  {} Hz",
-                        self.dir.display(),
-                        self.view.sample_rate
-                    ))
-                    .small()
-                    .weak(),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  ·  {} Hz",
+                            self.dir.display(),
+                            self.view.sample_rate
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                    let r = ui
+                        .small_button("Wyczyść…")
+                        .on_hover_text("Zaczyna sesję od nowa: nagrania do kosza, miks domyślny");
+                    if r.clicked() {
+                        self.confirm_clear = true;
+                    }
+                });
             });
             ui.add_space(16.0);
             ui.vertical(|ui| {
@@ -1319,6 +1425,7 @@ impl eframe::App for Gui<'_> {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
+        self.clear_dialog(&ctx);
         egui::Panel::top("transport").show(ui, |ui| {
             ui.add_space(6.0);
             self.transport(ui);

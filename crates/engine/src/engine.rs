@@ -249,6 +249,10 @@ impl Engine {
                 }
             }
             Command::Punch(p) => self.punch = p.filter(|(from, to)| from < to),
+            Command::NextTake(n) if self.can_start_take() => {
+                self.take = n.max(1) - 1;
+                self.status.take.store(self.take, Relaxed);
+            }
             Command::Strip { track, strip } if track < TRACKS => {
                 self.strips[track].set(&strip);
                 let soloing = self.strips.iter().any(|s| s.settings.solo);

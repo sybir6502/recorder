@@ -824,6 +824,10 @@ fn numbering_continues_after_earlier_takes() {
     assert_eq!(rig.control.status.last_take_written.load(Relaxed), 7);
     assert_eq!(read(&track_file(&take_dir(&dir, 7), 0)).len(), 10 * BLOCK);
     assert!(!take_dir(&dir, 1).exists());
+    // After the session was cleared, numbering starts again.
+    rig.send(Command::NextTake(1));
+    rig.blocks(1);
+    assert_eq!(rig.control.status.take.load(Relaxed), 0);
 }
 
 #[test]

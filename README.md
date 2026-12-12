@@ -71,7 +71,9 @@ Nagrywa i miksuje do 16 ścieżek z wejść karty i z sieci (od `lanbridge` albo
 pw-jack target/release/recorder ~/Nagrania/proba
 ```
 
-Katalog sesji powstaje sam, razem z plikiem `session.json`. Domyślnie ścieżki 1-2 to
+Katalog sesji powstaje sam, razem z plikiem `session.json`. Przycisk „Wyczyść…” obok nazwy sesji
+zaczyna ją od nowa (po potwierdzeniu): nagrania trafiają do kosza, skąd można je odzyskać,
+a miks, efekty, odsłuchy i zakres wstawki wracają do domyślnych. Przypisanie wejść zostaje. Domyślnie ścieżki 1-2 to
 pierwsze wejścia karty, a ścieżki 3-10 to strumienie stereo z sieci: port 9501 → ścieżki 3-4,
 9502 → 5-6, 9503 → 7-8, 9504 → 9-10. Muzyk wysyła więc na `adres-recordera:9501` itd.,
 np. `lanbridge --send 192.168.1.20:9502 --inputs 2`. Przypisanie zmienisz w `session.json`.
