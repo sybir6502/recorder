@@ -231,5 +231,10 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
      ✅ Testy: bloki obok siebie, przesunięty blok, wstawka na wierzchu, odrzucanie bloków
      nieznanych podejść, zamiana starego formatu; w oknie: nagrania jako bloki z falą,
      przesunięcie bloku, głowica odtwarzania.
+     Kopiowanie, wklejanie i powielanie bloków (Ctrl+C/V/D): kopia to nowy `Region`
+     tego samego pliku, na innej ścieżce z polem `source` (ścieżka, z której jest plik);
+     wiele bloków (całe podejście) zachowuje ścieżki i odstępy.
+     ✅ Testy: powielenie zaraz za blokiem, wklejenie na inną ścieżkę z jej plikiem,
+     wklejenie całego podejścia; w oknie: zaznaczenie, kopia na innej ścieżce, powielenie.
    - 7d. Eksport miksu do pliku.
    - 7e. NACK: bezstratne uzupełnianie nagrań z sieci.

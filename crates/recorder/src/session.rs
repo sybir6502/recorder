@@ -55,7 +55,7 @@ pub struct Punch {
 }
 
 /// A take's recording of one track, placed on the timeline.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Region {
     pub take: u32,
     /// Timeline position of the recording's first frame.
@@ -63,6 +63,17 @@ pub struct Region {
     /// The part that plays, frames of the recording (`None`: all of it; a punch-in).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trim: Option<(u64, u64)>,
+    /// The track (1-16) whose recording this is, when pasted to another track
+    /// (`None`: the track it lies on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<usize>,
+}
+
+impl Region {
+    /// The track (0-based) whose file plays, for a block lying on `track`.
+    pub fn file_track(&self, track: usize) -> usize {
+        self.source.map_or(track, |s| s.saturating_sub(1))
+    }
 }
 
 /// The punch-in range set on the timeline (frames) and whether recording uses it.
@@ -239,6 +250,7 @@ impl Session {
                             trim: t.punch.as_ref().map(|p| {
                                 (p.from.saturating_sub(t.start), p.to.saturating_sub(t.start))
                             }),
+                            source: None,
                         })
                         .collect()
                 })
@@ -248,7 +260,9 @@ impl Session {
         self.lanes.resize(TRACKS, Vec::new());
         for track in 0..TRACKS {
             let mut lane = std::mem::take(&mut self.lanes[track]);
-            lane.retain(|r| self.take_of(track, r.take).is_some());
+            lane.retain(|r| {
+                r.file_track(track) < TRACKS && self.take_of(r.file_track(track), r.take).is_some()
+            });
             self.lanes[track] = lane;
         }
     }
@@ -312,6 +326,69 @@ impl Session {
         }
     }
 
+    /// Copies blocks (`(track, index)`) for [`Session::paste`].
+    pub fn copy_blocks(&self, blocks: &[(usize, usize)]) -> Vec<(usize, Region)> {
+        blocks
+            .iter()
+            .filter_map(|&(k, i)| {
+                let mut r = *self.lanes.get(k)?.get(i)?;
+                r.source = Some(r.file_track(k) + 1);
+                Some((k, r))
+            })
+            .collect()
+    }
+
+    /// Lays copied blocks on top of the timeline so that the earliest starts at `at`. A
+    /// single block goes to `track` (if given), several keep their tracks. Returns where
+    /// the new blocks lie.
+    pub fn paste(
+        &mut self,
+        blocks: &[(usize, Region)],
+        track: Option<usize>,
+        at: u64,
+        sample_rate: u32,
+    ) -> Vec<(usize, usize)> {
+        let Some(first) = blocks
+            .iter()
+            .map(|(_, r)| self.span(r, sample_rate).0)
+            .min()
+        else {
+            return Vec::new();
+        };
+        let mut placed = Vec::new();
+        for &(k, mut r) in blocks {
+            let k = if blocks.len() == 1 {
+                track.unwrap_or(k)
+            } else {
+                k
+            };
+            if k >= TRACKS {
+                continue;
+            }
+            r.offset = (r.offset as i64 + at as i64 - first as i64).max(0) as u64;
+            if r.source == Some(k + 1) {
+                r.source = None;
+            }
+            self.add_region(k, r);
+            placed.push((k, self.lanes[k].len() - 1));
+        }
+        placed
+    }
+
+    /// Repeats a block right after itself; returns where the copy lies.
+    pub fn duplicate(&mut self, track: usize, index: usize, sample_rate: u32) -> Option<usize> {
+        let r = *self.lanes.get(track)?.get(index)?;
+        let (from, to) = self.span(&r, sample_rate);
+        self.add_region(
+            track,
+            Region {
+                offset: r.offset + (to - from),
+                ..r
+            },
+        );
+        Some(self.lanes[track].len() - 1)
+    }
+
     /// The tracks' recordings for the engine, from takes numbered up to `playable`
     /// (later ones may still be being written).
     pub fn engine_clips(&self, dir: &Path, playable: u32, sample_rate: u32) -> Vec<Option<Clip>> {
@@ -322,7 +399,8 @@ impl Session {
                     if r.take > playable {
                         continue;
                     }
-                    let path = engine::track_file(&engine::take_dir(dir, r.take), track);
+                    let file = engine::take_dir(dir, r.take);
+                    let path = engine::track_file(&file, r.file_track(track));
                     let (from, to) = self.span(r, sample_rate);
                     clip.overlay(path, r.offset, from, to);
                 }
@@ -591,6 +669,7 @@ mod tests {
                 take: 1,
                 offset: 0,
                 trim: None,
+                source: None,
             },
         );
         s.save(&dir).unwrap();
@@ -694,6 +773,7 @@ mod tests {
                 take: 1,
                 offset: 200_000,
                 trim: None,
+                source: None,
             },
         );
         let c = s.engine_clips(dir, 3, 48_000)[0].clone().unwrap();
@@ -707,6 +787,7 @@ mod tests {
                 take: 4,
                 offset: 20_000,
                 trim: Some((10_000, 40_000)),
+                source: None,
             },
         );
         let c = s.engine_clips(dir, 4, 48_000)[0].clone().unwrap();
@@ -725,6 +806,7 @@ mod tests {
             take: 2,
             offset: 0,
             trim: None,
+            source: None,
         });
         s.complete_lanes();
         assert_eq!(numbers(&s, 1), [1]);
@@ -733,6 +815,50 @@ mod tests {
         assert!(c.takes.is_empty() && c.lanes.iter().all(Vec::is_empty));
         assert_eq!((c.local.len(), c.network.len()), (2, 4));
         assert_eq!(c.mix.len(), TRACKS);
+    }
+
+    #[test]
+    fn blocks_are_copied_pasted_and_duplicated() {
+        let mut s = Session {
+            takes: vec![Take {
+                number: 1,
+                seconds: 1.0,
+                tracks: vec![1, 2],
+                start: 0,
+                punch: None,
+            }],
+            ..Session::default()
+        };
+        for k in 0..2 {
+            s.add_region(
+                k,
+                Region {
+                    take: 1,
+                    offset: 1000,
+                    ..Region::default()
+                },
+            );
+        }
+        let sr = 48_000;
+        // Duplicating puts the copy right after the block.
+        assert_eq!(s.duplicate(0, 0, sr), Some(1));
+        assert_eq!(s.span(&s.lanes[0][1], sr), (49_000, 97_000));
+        // A block pasted to another track still plays its own file.
+        let clip = s.copy_blocks(&[(0, 0)]);
+        assert_eq!(s.paste(&clip, Some(4), 100_000, sr), [(4, 0)]);
+        assert_eq!(s.lanes[4][0].source, Some(1));
+        assert_eq!(s.span(&s.lanes[4][0], sr), (100_000, 148_000));
+        let c = s.engine_clips(Path::new("/s"), 1, sr);
+        let seg = &c[4].as_ref().unwrap().segments[0];
+        assert_eq!(seg.path, Path::new("/s/take-001/track-01.wav"));
+        // A whole take keeps its tracks and their distance.
+        let both = s.copy_blocks(&[(0, 0), (1, 0)]);
+        assert_eq!(s.paste(&both, Some(7), 200_000, sr), [(0, 2), (1, 1)]);
+        assert_eq!(s.lanes[1][1].source, None);
+        assert_eq!(s.span(&s.lanes[1][1], sr).0, 200_000);
+        // It survives saving (the source is kept) and checking.
+        s.complete_lanes();
+        assert_eq!(s.lanes[4].len(), 1);
     }
 
     #[test]
@@ -750,12 +876,14 @@ mod tests {
                 Region {
                     take: 1,
                     offset: 0,
-                    trim: None
+                    trim: None,
+                    source: None
                 },
                 Region {
                     take: 2,
                     offset: 0,
-                    trim: Some((30_000, 60_000))
+                    trim: Some((30_000, 60_000)),
+                    source: None
                 }
             ]
         );

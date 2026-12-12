@@ -101,11 +101,15 @@ impl Gui<'_> {
             ui.label(
                 RichText::new(
                     "Przeciągnij blok, żeby go przesunąć (z Shift całe podejście) · \
-                     prawy przycisk: menu · kliknięcie w tło: przejdź tam",
+                     Ctrl+C / Ctrl+V: kopiuj i wklej w miejscu głowicy, na klikniętą \
+                     ścieżkę · Ctrl+D: powiel · prawy przycisk: menu",
                 )
                 .weak(),
             );
         });
+        if !ui.ctx().egui_wants_keyboard_input() {
+            self.timeline_keys(ui.ctx(), now);
+        }
         let zoom = ui.input(|i| i.zoom_delta());
         if zoom != 1.0 {
             self.tl_zoom = (self.tl_zoom * zoom).clamp(1.0, 64.0);
@@ -148,6 +152,7 @@ impl Gui<'_> {
             // Blocks, bottom first (later ones cover earlier ones).
             let playable = self.playable();
             let mut action = None;
+            let mut copy = None;
             for k in 0..TRACKS {
                 let lane = self.session.lanes[k].clone();
                 for (i, r) in lane.iter().enumerate() {
@@ -163,9 +168,18 @@ impl Gui<'_> {
                     let block =
                         Rect::from_x_y_ranges(x(from)..=x(to).max(x(from) + 2.0), rr.y_range());
                     let peaks = (r.take <= playable)
-                        .then(|| self.peaks.get(self.dir, r.take, k))
+                        .then(|| self.peaks.get(self.dir, r.take, r.file_track(k)))
                         .flatten();
                     paint_block(&painter, block, clip, &r, peaks.as_deref(), pps, srf, x0);
+                    if self.tl_sel == Some((k, i)) {
+                        let yellow = Color32::from_rgb(250, 210, 60);
+                        painter.rect_stroke(
+                            block,
+                            3.0,
+                            Stroke::new(2.0, yellow),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                     let resp = ui
                         .interact(
                             block,
@@ -178,6 +192,10 @@ impl Gui<'_> {
                             clock_text(from as f64 / srf),
                             clock_text(to as f64 / srf)
                         ));
+                    if resp.clicked() || resp.drag_started() || resp.secondary_clicked() {
+                        self.tl_sel = Some((k, i));
+                        self.tl_row = Some(k);
+                    }
                     if resp.drag_started() && !recording {
                         self.drag = Some(Drag {
                             track: k,
@@ -200,8 +218,26 @@ impl Gui<'_> {
                     }
                     resp.context_menu(|ui| {
                         ui.label(RichText::new(format!("Podejście {}", r.take)).weak());
+                        if ui.button("Kopiuj (Ctrl+C)").clicked() {
+                            copy = Some(vec![(k, i)]);
+                        }
                         if ui
-                            .button("Usuń z osi")
+                            .button("Kopiuj całe podejście")
+                            .on_hover_text("Wszystkie ścieżki tego podejścia, razem")
+                            .clicked()
+                        {
+                            copy = Some(self.take_blocks(r.take));
+                        }
+                        if ui
+                            .button("Powiel (Ctrl+D)")
+                            .on_hover_text("Kopia zaraz za tym blokiem")
+                            .clicked()
+                        {
+                            action = Some(Edit::Duplicate(k, i));
+                        }
+                        ui.separator();
+                        if ui
+                            .button("Usuń z osi (Delete)")
                             .on_hover_text("Nagranie zostaje na dysku")
                             .clicked()
                         {
@@ -282,15 +318,26 @@ impl Gui<'_> {
             }
             if bg.clicked()
                 && let Some(pos) = bg.interact_pointer_pos()
-                && pos.x > left + NAME_W
             {
-                self.control.send(Command::Locate(to_frames(pos.x)));
+                let k = ((pos.y - rect.top() - RULER_H) / ROW_H).floor();
+                self.tl_row = (k >= 0.0 && (k as usize) < TRACKS).then_some(k as usize);
+                self.tl_sel = None;
+                if pos.x > left + NAME_W {
+                    self.control.send(Command::Locate(to_frames(pos.x)));
+                }
             }
             bg.context_menu(|ui| {
                 let Some((k, _)) = self.tl_menu.filter(|(k, _)| *k < TRACKS) else {
                     ui.close();
                     return;
                 };
+                if !self.tl_clip.is_empty() {
+                    let at = self.tl_menu.map_or(0, |(_, f)| f);
+                    if ui.button("Wklej tutaj").clicked() {
+                        action = Some(Edit::Paste(Some(k), at));
+                    }
+                    ui.separator();
+                }
                 ui.label(RichText::new(format!("Ścieżka {}: wstaw nagranie", k + 1)).weak());
                 let takes: Vec<_> = self.session.track_takes(k).cloned().collect();
                 if takes.is_empty() {
@@ -307,10 +354,71 @@ impl Gui<'_> {
                     }
                 }
             });
+            if let Some(blocks) = copy {
+                self.copy_blocks(ui.ctx(), &blocks);
+            }
             if let Some(a) = action {
                 self.edit_timeline(a);
             }
         });
+    }
+
+    /// The blocks of a take on all tracks.
+    fn take_blocks(&self, take: u32) -> Vec<(usize, usize)> {
+        let lanes = &self.session.lanes;
+        (0..lanes.len())
+            .flat_map(|k| (0..lanes[k].len()).map(move |i| (k, i)))
+            .filter(|&(k, i)| lanes[k][i].take == take)
+            .collect()
+    }
+
+    fn copy_blocks(&mut self, ctx: &egui::Context, blocks: &[(usize, usize)]) {
+        self.tl_clip = self.session.copy_blocks(blocks);
+        if !self.tl_clip.is_empty() {
+            // Something in the system clipboard, so that Ctrl+V reaches the window.
+            ctx.copy_text("recorder: nagranie z osi czasu".into());
+            self.message = match self.tl_clip.len() {
+                1 => "Skopiowano blok - Ctrl+V wkleja w miejscu głowicy".into(),
+                n => format!("Skopiowano bloki ({n}) - Ctrl+V wkleja w miejscu głowicy"),
+            };
+        }
+    }
+
+    /// Keyboard shortcuts of the timeline (`now`: the playhead).
+    fn timeline_keys(&mut self, ctx: &egui::Context, now: u64) {
+        let (mut copy, mut paste, mut dup, mut delete) = (false, false, false, false);
+        for e in ctx.input(|i| i.events.clone()) {
+            match e {
+                egui::Event::Copy => copy = true,
+                egui::Event::Paste(_) => paste = true,
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => match key {
+                    egui::Key::C if modifiers.command => copy = true,
+                    egui::Key::V if modifiers.command => paste = true,
+                    egui::Key::D if modifiers.command => dup = true,
+                    egui::Key::Delete | egui::Key::Backspace => delete = true,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        let sel = self.tl_sel;
+        if copy && let Some(b) = sel {
+            self.copy_blocks(ctx, &[b]);
+        }
+        if paste && !self.tl_clip.is_empty() {
+            self.edit_timeline(Edit::Paste(self.tl_row, now));
+        }
+        if dup && let Some((k, i)) = sel {
+            self.edit_timeline(Edit::Duplicate(k, i));
+        }
+        if delete && let Some((k, i)) = sel {
+            self.edit_timeline(Edit::Remove(k, i));
+        }
     }
 
     /// Applies a change of the timeline.
@@ -354,12 +462,23 @@ impl Gui<'_> {
                 if i < lanes[k].len() {
                     lanes[k].remove(i);
                 }
+                self.tl_sel = None;
             }
             Edit::Raise(k, i) => {
                 if i < lanes[k].len() {
                     let r = lanes[k].remove(i);
                     lanes[k].push(r);
+                    self.tl_sel = Some((k, lanes[k].len() - 1));
                 }
+            }
+            Edit::Duplicate(k, i) => {
+                let sr = self.view.sample_rate;
+                self.tl_sel = self.session.duplicate(k, i, sr).map(|j| (k, j));
+            }
+            Edit::Paste(track, at) => {
+                let sr = self.view.sample_rate;
+                let placed = self.session.paste(&self.tl_clip, track, at, sr);
+                self.tl_sel = placed.last().copied();
             }
             Edit::Insert(k, number) => {
                 if let Some(t) = self.session.take_of(k, number) {
@@ -369,6 +488,7 @@ impl Gui<'_> {
                         trim: t.punch.as_ref().map(|p| {
                             (p.from.saturating_sub(t.start), p.to.saturating_sub(t.start))
                         }),
+                        source: None,
                     };
                     self.session.add_region(k, r);
                 }
@@ -388,6 +508,10 @@ enum Edit {
     Remove(usize, usize),
     Raise(usize, usize),
     Insert(usize, u32),
+    /// A copy of a block right after it.
+    Duplicate(usize, usize),
+    /// The copied blocks at a position, on a track (a single block) or their own.
+    Paste(Option<usize>, u64),
 }
 
 /// Draws a block with its waveform (`peaks` of the whole recording).

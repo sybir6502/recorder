@@ -165,6 +165,10 @@ struct Gui<'a> {
     tl_menu: Option<(usize, u64)>,
     /// The timeline changed while playing: play on from the same place with it.
     relocate: bool,
+    /// The selected block (track, index), the track to paste to, and the copied blocks.
+    tl_sel: Option<(usize, usize)>,
+    tl_row: Option<usize>,
+    tl_clip: Vec<(usize, Region)>,
     /// The tracks' recordings changed: hand them to the engine again.
     clips_dirty: bool,
     /// Position being dragged on the timeline bar, seconds.
@@ -252,6 +256,9 @@ pub fn run(
                 drag: None,
                 tl_menu: None,
                 relocate: false,
+                tl_sel: None,
+                tl_row: None,
+                tl_clip: Vec::new(),
                 clips_dirty: false,
                 seek: None,
                 message,
@@ -399,6 +406,7 @@ impl Gui<'_> {
                             take: number,
                             offset: start,
                             trim,
+                            source: None,
                         };
                         self.session.add_region(track - 1, r);
                     }
@@ -634,6 +642,8 @@ impl Gui<'_> {
         self.playable_base = 0;
         self.written_seen = 0;
         self.peaks = timeline::Peaks::new();
+        self.tl_sel = None;
+        self.tl_clip.clear();
         self.last_recorded = 0;
         self.clips_dirty = true;
         self.dirty = None;

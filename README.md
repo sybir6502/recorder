@@ -101,6 +101,11 @@ Okno:
   - prawy przycisk w pustym miejscu wiersza: wstawia z powrotem dowolne podejście tej
     ścieżki w jego pierwotnym miejscu;
   - kliknięcie w tło przenosi tam odtwarzanie; Ctrl+kółko albo suwak powiększa.
+  - kliknięcie zaznacza blok; Ctrl+C kopiuje go (w menu także „Kopiuj całe podejście”),
+    Ctrl+V wkleja w miejscu głowicy na ścieżkę klikniętą ostatnio (można więc powielić
+    fragment na innej ścieżce), Ctrl+D powiela blok zaraz za nim, Delete usuwa go z osi.
+    W menu pustego miejsca jest też „Wklej tutaj”. Kopia nie zajmuje miejsca na dysku -
+    gra ten sam plik.
 - **Konsola**: pasek na ścieżkę:
   - przycisk ● uzbraja ścieżkę do nagrywania;
   - pasek pod nim to poziom nagrywanego sygnału z lampką przesterowania;
