@@ -1,0 +1,259 @@
+//! recorder: multitrack recorder for a band on a LAN. Records local JACK inputs and
+//! network streams (lanbridge, looper) into a session directory; operated from the
+//! terminal.
+
+mod session;
+mod ui;
+
+use std::net::{SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use netaudio::net::now_ns;
+use netaudio::{AudioChunk, Receiver, ReceiverConfig, Stats};
+
+use session::{Session, Source};
+
+// In debug builds any allocation inside the audio callback aborts the program.
+#[cfg(debug_assertions)]
+#[global_allocator]
+static ALLOC: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
+/// Largest JACK block handled (PipeWire's maximum quantum).
+const MAX_BLOCK: usize = 8192;
+/// Most engine input slots.
+const MAX_SLOTS: usize = 64;
+
+#[derive(Parser)]
+#[command(version, about = "Wielościeżkowy magnetofon dla zespołu w sieci LAN")]
+struct Args {
+    /// Katalog sesji (tworzony, jeśli nie istnieje; ustawienia w session.json).
+    session: PathBuf,
+    /// Nazwa klienta JACK.
+    #[arg(long, default_value = "recorder")]
+    name: String,
+    /// Nie łącz portów ze sprzętem automatycznie.
+    #[arg(long)]
+    no_connect: bool,
+}
+
+/// One UDP port: its receive thread's queue and the audio-thread receiver.
+struct NetSource {
+    port: u16,
+    incoming: rtrb::Consumer<AudioChunk>,
+    receiver: Receiver,
+    bufs: Vec<Vec<f32>>,
+    stats: Arc<Stats>,
+}
+
+/// What the UI shows about a network input.
+pub struct NetView {
+    pub port: u16,
+    pub stats: Arc<Stats>,
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let (mut session, created) = Session::open(&args.session)?;
+    let slots = session.slots();
+    if slots.len() > MAX_SLOTS {
+        bail!("najwyżej {MAX_SLOTS} wejść");
+    }
+
+    let (client, _) = jack::Client::new(&args.name, jack::ClientOptions::NO_START_SERVER).context(
+        "nie można połączyć się z serwerem JACK/PipeWire (spróbuj: pw-jack recorder ...)",
+    )?;
+    let sample_rate = client.sample_rate();
+    // Network threads run just below the JACK audio thread (they feed it).
+    // SAFETY: the client pointer is valid while `client` lives.
+    let audio_prio = unsafe { jack::jack_sys::jack_client_real_time_priority(client.raw()) };
+    let net_prio = (audio_prio - 5).clamp(1, 99) as u8;
+
+    let in_ports = (1..=session.local.len())
+        .map(|i| client.register_port(&format!("in_{i}"), jack::AudioIn::default()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out_ports = ["out_L", "out_R"]
+        .iter()
+        .map(|n| client.register_port(n, jack::AudioOut::default()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let in_names: Vec<String> = in_ports.iter().filter_map(|p| p.name().ok()).collect();
+    let out_names: Vec<String> = out_ports.iter().filter_map(|p| p.name().ok()).collect();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut threads = Vec::new();
+    let mut rt_error = None;
+    let mut sources = Vec::new();
+    for n in &session.network {
+        let addr = SocketAddr::from(([0, 0, 0, 0], n.port));
+        let socket = UdpSocket::bind(addr).with_context(|| format!("port {}", n.port))?;
+        netaudio::set_low_latency(&socket);
+        let stats = Arc::new(Stats::default());
+        let (incoming, worker) = netaudio::receiver_link(socket, None, stats.clone());
+        let (handle, rt) = worker.spawn_realtime(stop.clone(), net_prio)?;
+        threads.push(handle);
+        if let Err(e) = rt {
+            rt_error = Some(e);
+        }
+        let margin = (session.buffer_ms * sample_rate as f64 / 1000.0).round() as u32;
+        sources.push(NetSource {
+            port: n.port,
+            incoming,
+            receiver: Receiver::new(
+                ReceiverConfig::new(n.channels, sample_rate, margin),
+                stats.clone(),
+            ),
+            bufs: vec![vec![0.0; MAX_BLOCK]; n.channels],
+            stats,
+        });
+    }
+    let net_views: Vec<NetView> = sources
+        .iter()
+        .map(|s| NetView {
+            port: s.port,
+            stats: s.stats.clone(),
+        })
+        .collect();
+    // Where each engine slot comes from: a local port, or (source, channel).
+    let slot_map: Vec<(usize, usize)> = slots
+        .iter()
+        .map(|s| match s {
+            Source::Local { index } => (usize::MAX, *index),
+            Source::Net { port, channel } => (
+                sources.iter().position(|n| n.port == *port).expect("port"),
+                *channel,
+            ),
+        })
+        .collect();
+
+    let (mut engine, mut control, writer) = engine::new(engine::Config::new(
+        sample_rate,
+        slots.len(),
+        args.session.clone(),
+    ));
+    for (track, slot) in session.track_slots().iter().enumerate() {
+        control.send(engine::Command::Assign {
+            track,
+            input: *slot,
+        });
+    }
+    threads.push(writer.spawn(stop.clone())?);
+
+    let mut last: Option<(u32, u64)> = None; // frame time and length of the previous cycle
+    let process = jack::contrib::ClosureProcessHandler::new(
+        move |_: &jack::Client, ps: &jack::ProcessScope| {
+            let frames = ps.n_frames() as usize;
+            let mut it = out_ports.iter_mut();
+            let mut outs: [&mut [f32]; 2] =
+                std::array::from_fn(|_| it.next().map_or(&mut [][..], |p| p.as_mut_slice(ps)));
+            if frames > MAX_BLOCK {
+                for o in outs.iter_mut() {
+                    o.fill(0.0);
+                }
+                return jack::Control::Continue;
+            }
+            let now = now_ns();
+            let frame_time = ps.last_frame_time();
+            let skipped = last.map_or(0, |(prev, len)| {
+                (frame_time.wrapping_sub(prev) as u64).saturating_sub(len)
+            });
+            last = Some((frame_time, frames as u64));
+            let locals: [&[f32]; MAX_SLOTS] =
+                std::array::from_fn(|i| in_ports.get(i).map_or(&[][..], |p| p.as_slice(ps)));
+            assert_no_alloc::assert_no_alloc(|| {
+                for s in sources.iter_mut() {
+                    while let Ok(chunk) = s.incoming.pop() {
+                        s.receiver.push(&chunk);
+                    }
+                    s.receiver.skip(skipped);
+                    let n = s.bufs.len();
+                    let mut it = s.bufs.iter_mut();
+                    let mut bufs: [&mut [f32]; MAX_SLOTS] = std::array::from_fn(|_| {
+                        it.next().map_or(&mut [][..], |b| &mut b[..frames])
+                    });
+                    s.receiver.process(&mut bufs[..n], frames, now);
+                }
+                let mut slot = slot_map.iter();
+                let inputs: [&[f32]; MAX_SLOTS] = std::array::from_fn(|_| match slot.next() {
+                    Some(&(usize::MAX, i)) => locals[i],
+                    Some(&(src, ch)) => &sources[src].bufs[ch][..frames],
+                    None => &[][..],
+                });
+                engine.process(&inputs[..slot_map.len()], &mut outs, frames);
+            });
+            jack::Control::Continue
+        },
+    );
+    let active = client.activate_async((), process)?;
+    let mut connections = Vec::new();
+    if !args.no_connect {
+        connect(
+            active.as_client(),
+            &session,
+            &in_names,
+            &out_names,
+            &mut connections,
+        );
+    }
+
+    let latency = |i: usize| {
+        in_names
+            .get(i)
+            .and_then(|n| active.as_client().port_by_name(n))
+            .and_then(|p| p.get_latency_range(jack::LatencyType::Capture).ok())
+            .map_or(0, |(_, max)| max)
+    };
+    let view = ui::View {
+        dir: args.session.clone(),
+        sample_rate,
+        created,
+        labels: {
+            let t = session.track_slots();
+            std::array::from_fn(|k| t[k].map(|s| slots[s].label()))
+        },
+        nets: net_views,
+        connections,
+        rt_error,
+    };
+    let result = ui::run(&view, &mut control, &mut session, &args.session, &|i| {
+        latency(i)
+    });
+
+    // The writer finishes what is queued before it stops.
+    stop.store(true, Relaxed);
+    drop(active);
+    for t in threads {
+        let _ = t.join();
+    }
+    result
+}
+
+/// Connects local inputs (their `connect` port, else the next physical capture port) and
+/// the monitor outputs to the first playback ports. Returns what was done, for the UI.
+fn connect(
+    client: &jack::Client,
+    session: &Session,
+    ins: &[String],
+    outs: &[String],
+    report: &mut Vec<String>,
+) {
+    let physical = |flag| client.ports(None, Some("audio"), flag | jack::PortFlags::IS_PHYSICAL);
+    let mut capture = physical(jack::PortFlags::IS_OUTPUT).into_iter();
+    let playback = physical(jack::PortFlags::IS_INPUT);
+    let mut link = |src: &str, dst: &str| {
+        report.push(match client.connect_ports_by_name(src, dst) {
+            Ok(()) | Err(jack::Error::PortAlreadyConnected(..)) => format!("{src} → {dst}"),
+            Err(e) => format!("! {src} → {dst}: {e}"),
+        });
+    };
+    for (l, dst) in session.local.iter().zip(ins) {
+        if let Some(src) = l.connect.clone().or_else(|| capture.next()) {
+            link(&src, dst);
+        }
+    }
+    for (src, dst) in outs.iter().zip(playback.iter()) {
+        link(src, dst);
+    }
+}
