@@ -78,6 +78,16 @@ impl Region {
     }
 }
 
+/// A text note at a place of a track, for editing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Label {
+    /// Track, 1-16.
+    pub track: usize,
+    /// Timeline position, frames.
+    pub at: u64,
+    pub text: String,
+}
+
 /// The punch-in range set on the timeline (frames) and whether recording uses it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PunchRange {
@@ -129,6 +139,9 @@ pub struct Session {
     /// The punch-in range.
     #[serde(default)]
     pub punch: PunchRange,
+    /// Text notes on the tracks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<Label>,
     /// Mixer settings of tracks 1-16 (missing: stereo network pairs panned apart).
     #[serde(default)]
     pub mix: Vec<Strip>,
@@ -168,6 +181,7 @@ impl Default for Session {
             lanes: vec![Vec::new(); TRACKS],
             old_clips: Vec::new(),
             punch: PunchRange::default(),
+            labels: Vec::new(),
             mix: Vec::new(),
             master: Master::default(),
             effects: Effects::default(),
@@ -259,6 +273,7 @@ impl Session {
                 .collect();
         }
         self.old_clips.clear();
+        self.labels.retain(|l| (1..=TRACKS).contains(&l.track));
         self.lanes.resize(TRACKS, Vec::new());
         for track in 0..TRACKS {
             let mut lane = std::mem::take(&mut self.lanes[track]);
@@ -790,6 +805,11 @@ mod tests {
         s.mix[2].gate.enabled = true;
         s.mix[2].gate.threshold_db = -38.0;
         s.master.fader_db = -2.0;
+        s.labels.push(Label {
+            track: 2,
+            at: 96_000,
+            text: "wejście wokalu".into(),
+        });
         s.takes.push(Take {
             number: 1,
             seconds: 12.5,
@@ -942,11 +962,21 @@ mod tests {
             trim: None,
             source: None,
         });
+        for track in [2, 0, 17] {
+            s.labels.push(Label {
+                track,
+                at: 0,
+                text: "x".into(),
+            });
+        }
         s.complete_lanes();
         assert_eq!(numbers(&s, 1), [1]);
+        // Labels of tracks that do not exist (hand-edited files) are dropped.
+        assert_eq!(s.labels.len(), 1);
         // Clearing keeps the inputs only.
         let c = s.cleared();
         assert!(c.takes.is_empty() && c.lanes.iter().all(Vec::is_empty));
+        assert!(c.labels.is_empty());
         assert_eq!((c.local.len(), c.network.len()), (2, 4));
         assert_eq!(c.mix.len(), TRACKS);
     }

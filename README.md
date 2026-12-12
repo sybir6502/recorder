@@ -111,6 +111,11 @@ Okno:
     przycisk w zaznaczeniu: „Przytnij do zaznaczenia”, „Wytnij zaznaczony fragment”
     (Delete), „Kopiuj” (Ctrl+C), „Podziel na granicach”, „Ustaw jako zakres wstawki”.
     Escape zdejmuje zaznaczenie;
+  - etykiety: „Dodaj etykietę tutaj” w menu pod prawym przyciskiem (na bloku albo w pustym
+    miejscu) albo L (w miejscu głowicy, na klikniętej ścieżce) dodaje notatkę - pomarańczowy
+    kwadracik u góry wiersza; po najechaniu pokazuje tekst. Kliknięcie otwiera edycję
+    (Zapisz - także Ctrl+Enter, Usuń, Anuluj), przeciągnięcie przesuwa, a prawy przycisk
+    daje „Edytuj…” i „Usuń etykietę”. Etykiety zapisują się w sesji;
   - kliknięcie zaznacza blok; Ctrl+C kopiuje go (w menu także „Kopiuj całe podejście”),
     Ctrl+V wkleja w miejscu głowicy na ścieżkę klikniętą ostatnio (można więc powielić
     fragment na innej ścieżce), Ctrl+D powiela blok zaraz za nim, Delete usuwa go z osi.

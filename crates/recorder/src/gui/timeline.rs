@@ -10,8 +10,8 @@ use std::time::Instant;
 use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use engine::{Command, TRACKS};
 
-use super::{Gui, RED, clock_text};
-use crate::session::{PunchRange, Region};
+use super::{Gui, ORANGE, RED, clock_text};
+use crate::session::{Label, PunchRange, Region};
 
 const NAME_W: f32 = 120.0;
 const RULER_H: f32 = 22.0;
@@ -99,6 +99,15 @@ impl Range {
     }
 }
 
+/// The label editor: an existing label (`index`) or a new one.
+struct LabelEdit {
+    index: Option<usize>,
+    track: usize,
+    at: u64,
+    text: String,
+    focus: bool,
+}
+
 /// The timeline view's state.
 pub(super) struct State {
     peaks: Peaks,
@@ -118,6 +127,9 @@ pub(super) struct State {
     range: Option<Range>,
     /// Where a range selection started: track and frame.
     anchor: Option<(usize, u64)>,
+    /// A label being dragged (index, frames) and the label being edited.
+    label_drag: Option<(usize, i64)>,
+    label_edit: Option<LabelEdit>,
     /// Horizontal scroll, and a new one to apply (after zooming).
     scroll: f32,
     scroll_to: Option<f32>,
@@ -137,6 +149,8 @@ impl State {
             clip: Vec::new(),
             range: None,
             anchor: None,
+            label_drag: None,
+            label_edit: None,
             scroll: 0.0,
             scroll_to: None,
         }
@@ -219,8 +233,8 @@ impl Gui<'_> {
                 RichText::new(
                     "Ctrl+kółko: powiększ · nazwa ścieżki: wyższy wiersz · tło: kliknij = przejdź, \
                  przeciągnij = zaznacz fragment · blok: przeciągnij = przesuń (Shift: całe \
-                 podejście), krawędź = przytnij · S: podziel · Ctrl+C/V/D · Delete · prawy \
-                 przycisk: menu",
+                 podejście), krawędź = przytnij · S: podziel · L: etykieta · Ctrl+C/V/D · \
+                 Delete · prawy przycisk: menu",
                 )
                 .weak()
                 .small(),
@@ -254,6 +268,7 @@ impl Gui<'_> {
         }
         let pps = fit * self.tl.zoom as f64;
         let out = scroll.show(ui, |ui| self.timeline_body(ui, pps, total_s, now));
+        self.label_dialog(ui.ctx());
         self.tl.scroll = out.state.clamped_offset().x;
     }
 
@@ -351,6 +366,11 @@ impl Gui<'_> {
                     self.tl.row = Some(k);
                     self.tl.range = None;
                 }
+                if resp.secondary_clicked()
+                    && let Some(pos) = resp.interact_pointer_pos()
+                {
+                    self.tl.menu = Some((k, to_frames(pos.x)));
+                }
                 if resp.drag_started() && !recording {
                     let pos = ui.input(|i| i.pointer.press_origin());
                     self.tl.drag = Some(Drag {
@@ -377,6 +397,10 @@ impl Gui<'_> {
                 }
                 resp.context_menu(|ui| {
                     ui.label(RichText::new(format!("Podejście {}", r.take)).weak());
+                    if ui.button("Dodaj etykietę tutaj").clicked() {
+                        let at = self.tl.menu.map_or(now, |(_, f)| f);
+                        self.edit_label(None, k + 1, at);
+                    }
                     if ui.button("Kopiuj (Ctrl+C)").clicked() {
                         copy = Some(vec![(k, i)]);
                     }
@@ -437,6 +461,84 @@ impl Gui<'_> {
                 Stroke::new(1.0, YELLOW),
                 egui::StrokeKind::Inside,
             );
+        }
+        // Labels: a square at their place; the text shows on hover.
+        for (n, l) in self.session.labels.clone().iter().enumerate() {
+            let k = l.track.wrapping_sub(1);
+            if k >= TRACKS {
+                continue;
+            }
+            let at = match self.tl.label_drag {
+                Some((m, f)) if m == n => (l.at as i64 + f).max(0) as u64,
+                _ => l.at,
+            };
+            let (lx, r) = (x(at), row(k));
+            painter.line_segment(
+                [Pos2::new(lx, r.top()), Pos2::new(lx, r.bottom())],
+                Stroke::new(1.0, ORANGE.gamma_multiply(0.7)),
+            );
+            let sq = Rect::from_center_size(Pos2::new(lx, r.top() + 7.0), Vec2::splat(10.0));
+            painter.rect_filled(sq, 2.0, ORANGE);
+            painter.rect_stroke(
+                sq,
+                2.0,
+                Stroke::new(1.0, Color32::BLACK),
+                egui::StrokeKind::Inside,
+            );
+            let text = if l.text.trim().is_empty() {
+                "(pusta etykieta)".to_string()
+            } else {
+                l.text.clone()
+            };
+            let resp = ui
+                .interact(
+                    sq.expand(3.0),
+                    ui.scope_id().with(("label", n)),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_ui(|ui| {
+                    ui.label(RichText::new(&text).strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  ·  kliknij, żeby zmienić; przeciągnij, żeby przesunąć",
+                            fine_text(l.at as f64 / srf)
+                        ))
+                        .weak()
+                        .small(),
+                    );
+                });
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                self.edit_label(Some(n), l.track, l.at);
+            }
+            if resp.drag_started() {
+                self.tl.label_drag = Some((n, 0));
+            }
+            if resp.dragged()
+                && let Some((m, f)) = self.tl.label_drag.as_mut()
+                && *m == n
+            {
+                *f += (resp.drag_delta().x as f64 / pps * srf) as i64;
+            }
+            if resp.drag_stopped()
+                && let Some((m, f)) = self.tl.label_drag.take()
+                && let Some(l) = self.session.labels.get_mut(m)
+            {
+                l.at = (l.at as i64 + f).max(0) as u64;
+                self.dirty.get_or_insert_with(Instant::now);
+            }
+            resp.context_menu(|ui| {
+                if ui.button("Edytuj…").clicked() {
+                    self.edit_label(Some(n), l.track, l.at);
+                }
+                if ui.button("Usuń etykietę").clicked() {
+                    self.session.labels.remove(n);
+                    self.dirty.get_or_insert_with(Instant::now);
+                    ui.close();
+                }
+            });
         }
         // Ruler and track names stay in view while scrolling.
         let top = rect.top().max(clip.top());
@@ -586,6 +688,9 @@ impl Gui<'_> {
                 }
                 return;
             }
+            if ui.button("Dodaj etykietę tutaj").clicked() {
+                self.edit_label(None, k + 1, at);
+            }
             if !self.tl.clip.is_empty() {
                 if ui.button("Wklej tutaj").clicked() {
                     action = Some(Edit::Paste(Some(k), at));
@@ -689,6 +794,7 @@ impl Gui<'_> {
     fn timeline_keys(&mut self, ctx: &egui::Context, now: u64) {
         let (mut copy, mut paste, mut dup, mut delete, mut split, mut escape) =
             (false, false, false, false, false, false);
+        let mut label = false;
         for e in ctx.input(|i| i.events.clone()) {
             match e {
                 egui::Event::Copy => copy = true,
@@ -705,6 +811,7 @@ impl Gui<'_> {
                     egui::Key::S if !modifiers.command => split = true,
                     egui::Key::Delete | egui::Key::Backspace => delete = true,
                     egui::Key::Escape => escape = true,
+                    egui::Key::L if !modifiers.command => label = true,
                     _ => {}
                 },
                 _ => {}
@@ -746,6 +853,111 @@ impl Gui<'_> {
             self.tl.sel = None;
             self.tl.range = None;
         }
+        if label {
+            match self.tl.sel.map(|(k, _)| k).or(self.tl.row) {
+                Some(k) => self.edit_label(None, k + 1, now),
+                None => self.message = "Kliknij ścieżkę, na której ma być etykieta".into(),
+            }
+        }
+    }
+
+    /// Opens the label editor for label `index` (`None`: a new one at `track`, `at`).
+    fn edit_label(&mut self, index: Option<usize>, track: usize, at: u64) {
+        let text = index
+            .and_then(|n| self.session.labels.get(n))
+            .map(|l| l.text.clone())
+            .unwrap_or_default();
+        self.tl.label_edit = Some(LabelEdit {
+            index,
+            track,
+            at,
+            text,
+            focus: true,
+        });
+    }
+
+    /// The label editor, when open.
+    fn label_dialog(&mut self, ctx: &egui::Context) {
+        let Some(e) = self.tl.label_edit.as_mut() else {
+            return;
+        };
+        let srf = self.view.sample_rate as f64;
+        let (mut save, mut delete, mut cancel) = (false, false, false);
+        let modal = egui::Modal::new(egui::Id::unique("label-editor")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            let what = if e.index.is_some() {
+                "Etykieta"
+            } else {
+                "Nowa etykieta"
+            };
+            ui.heading(what);
+            ui.label(
+                RichText::new(format!(
+                    "ścieżka {}  ·  {}",
+                    e.track,
+                    fine_text(e.at as f64 / srf)
+                ))
+                .weak(),
+            );
+            ui.add_space(6.0);
+            let r = ui.add(
+                egui::TextEdit::multiline(&mut e.text)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("np. „wejście wokalu”, „do poprawki: fałsz w refrenie”"),
+            );
+            if std::mem::take(&mut e.focus) {
+                r.request_focus();
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command) {
+                save = true;
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(RichText::new("Zapisz").strong())
+                    .on_hover_text("Ctrl+Enter")
+                    .clicked()
+                {
+                    save = true;
+                }
+                if e.index.is_some() && ui.button("Usuń").clicked() {
+                    delete = true;
+                }
+                if ui.button("Anuluj").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if !(save || delete || cancel) {
+            return;
+        }
+        let Some(e) = self.tl.label_edit.take() else {
+            return;
+        };
+        let labels = &mut self.session.labels;
+        match (e.index, save, delete) {
+            (Some(n), _, true) => {
+                if n < labels.len() {
+                    labels.remove(n);
+                }
+            }
+            (Some(n), true, _) => {
+                if let Some(l) = labels.get_mut(n) {
+                    l.text = e.text;
+                }
+            }
+            (None, true, _) if !e.text.trim().is_empty() => labels.push(Label {
+                track: e.track,
+                at: e.at,
+                text: e.text,
+            }),
+            _ => return,
+        }
+        self.dirty.get_or_insert_with(Instant::now);
     }
 
     /// Applies a change of the timeline.

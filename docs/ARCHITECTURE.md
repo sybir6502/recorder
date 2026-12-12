@@ -239,7 +239,9 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
      Edycja: podział bloku, wycinanie i przycinanie zaznaczonego fragmentu, przycinanie
      krawędzi - wszystko przez zakres `trim` bloku, pliki zostają nietknięte. Początek
      pliku bloku (`Region.offset`, `Segment.start`) może leżeć przed 0:00, gdy gra tylko
-     dalsza część nagrania; przesuwanie ogranicza widoczny początek bloku, nie pliku. Kolejne
+     dalsza część nagrania; przesuwanie ogranicza widoczny początek bloku, nie pliku.
+     Etykiety: notatki tekstowe w miejscu ścieżki (`Session.labels`: ścieżka, położenie,
+     tekst), niezależne od bloków; kwadracik z tekstem w dymku, edycja w okienku. Kolejne
      kawałki tego samego nagrania (podzielony blok) idą do silnika jako jeden odcinek,
      więc podział nie dodaje przejścia. Powiększenie do 4 ramek na piksel, fala ze
      szczytów co 32 próbki.
