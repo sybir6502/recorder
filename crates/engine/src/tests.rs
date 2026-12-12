@@ -857,24 +857,26 @@ fn punch_ins_replace_a_range_of_the_recording_below() {
     assert_eq!(segment_gain(10, 0, 200), 1.0);
 }
 
-/// Plays from 0 until `frames` timeline frames went by; the left output by timeline frame
+/// Plays (or records: `start`) from 0 until `frames` timeline frames went by; the left output by timeline frame
 /// (the limiter's delay taken out).
 fn play_left(
     engine: &mut Engine,
     control: &mut Control,
     inputs: &[&[f32]],
+    start: Command,
     frames: u64,
 ) -> Vec<f32> {
     let lat = engine.output_latency();
     let status = control.status.clone();
     control.send(Command::Locate(0));
-    control.send(Command::Play);
+    control.send(start);
     let mut out = Vec::new();
     let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
     for _ in 0..20_000 {
         let before = status.timeline.load(Relaxed);
         assert_no_alloc(|| engine.process(inputs, &mut [&mut l[..], &mut r[..]], BLOCK));
-        if status.timeline.load(Relaxed) == before {
+        // Only blocks that played on from where the last one ended (not the locate).
+        if status.timeline.load(Relaxed) != before + BLOCK as u64 {
             std::thread::sleep(std::time::Duration::from_micros(200));
             continue;
         }
@@ -913,7 +915,7 @@ fn plays_punch_ins_over_the_recording_with_crossfades() {
         },
     });
     with_reader(reader, || {
-        let out = play_left(&mut engine, &mut control, &[], 16_000);
+        let out = play_left(&mut engine, &mut control, &[], Command::Play, 16_000);
         for (p, &y) in out.iter().enumerate().take(16_000).skip(2048) {
             // (The first frames: the pan glides to the left.)
             let p = p as u64;
@@ -959,7 +961,25 @@ fn armed_tracks_hear_their_recording_around_the_punch_in() {
     control.send(Command::Punch(Some((4096, 8192))));
     let input = vec![live; BLOCK];
     with_reader(reader, || {
-        let out = play_left(&mut engine, &mut control, &[&input[..]], 12_000);
+        // Just playing, the armed track plays its recording, like a tape machine.
+        let out = play_left(
+            &mut engine,
+            &mut control,
+            &[&input[..]],
+            Command::Play,
+            12_000,
+        );
+        for (p, &y) in out.iter().enumerate().take(12_000).skip(2048) {
+            assert!((y - a).abs() < 1e-6, "at {p}: {y}");
+        }
+        // Recording: its input in the range, its recording around it.
+        let out = play_left(
+            &mut engine,
+            &mut control,
+            &[&input[..]],
+            Command::Record,
+            12_000,
+        );
         for (p, &y) in out.iter().enumerate().take(12_000).skip(2048) {
             // (The first frames: the pan glides to the left.)
             let p = p as u64;

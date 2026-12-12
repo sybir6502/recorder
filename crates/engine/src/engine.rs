@@ -518,12 +518,13 @@ impl Engine {
 
     fn track_block(&mut self, track: usize, inputs: &[&[f32]], at: usize, n: usize, mon: bool) {
         let t = self.tracks[track];
-        // While playing, a track with a clip plays it, unless it is armed: then it hears
-        // its input and its clip's samples are dropped to stay in step.
+        // While playing, a track with a clip plays it, like a tape machine: an armed one
+        // hears its input only while it is recorded (its clip's samples are then dropped
+        // to stay in step; in a punch-in it still hears its clip around the range).
         let clip = self.play.plays(track);
-        // In a punch-in range, armed tracks still hear their recording around it.
-        let punch = self.punch.filter(|_| clip && t.armed);
-        if clip && t.armed {
+        let live = t.armed && self.recording;
+        let punch = self.punch.filter(|_| clip && live);
+        if clip && live {
             match punch {
                 Some(_) => {
                     let missing = self.play.read(track, &mut self.clip_block[..n]);
@@ -534,7 +535,7 @@ impl Engine {
                 None => self.play.skip(track, n),
             }
         }
-        let from_clip = clip && !t.armed;
+        let from_clip = clip && !live;
         let src = t
             .input
             .and_then(|i| inputs.get(i))

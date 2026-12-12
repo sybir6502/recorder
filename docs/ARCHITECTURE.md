@@ -193,8 +193,10 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
 7. Magnetofon w pełni: odtwarzanie i dogrywanie, punch-in, eksport, bezstratne
    uzupełnianie nagrań (NACK). Decyzje: jedna oś czasu („jak magnetofon”); każda ścieżka
    ma bieżące nagranie (domyślnie ostatnie), starsze podejścia zostają na dysku i można
-   je wybrać; odsłuch automatyczny - przy odtwarzaniu ścieżka z nagraniem gra je,
-   uzbrojona słychać na żywo, w stopie wszystko na żywo.
+   je wybrać; odsłuch automatyczny jak w magnetofonie (auto-input) - przy odtwarzaniu
+   ścieżka z nagraniem gra je (także uzbrojona), nagrywana ścieżka słychać na żywo,
+   w stopie wszystko na żywo. (Pierwsza wersja dawała uzbrojonym ścieżkom wejście już
+   przy odtwarzaniu - w próbie wyglądało to, jakby odtwarzanie nie działało.)
    - 7a. Odtwarzanie i dogrywanie: `engine::Reader` (osobny wątek) czyta pliki WAV
      bieżących nagrań i podaje je kolejkami `rtrb` (2 s na ścieżkę); przewinięcie to
      uzgadnianie z numerem generacji (wątek audio opróżnia kolejki, czytnik wypełnia od
@@ -211,7 +213,7 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
      obejmuje całość (zapas na przejścia), a w sesji podejście pamięta zakres i nagranie,
      na które je nałożono (`Take.punch`). Nagranie ścieżki to warstwy: `engine::Clip`
      jest listą odcinków plików, a `Clip::overlay` wycina pod wstawką; na granicach
-     przejście równej mocy przez 256 próbek. Uzbrojona ścieżka słyszy w zakresie wejście,
+     przejście równej mocy przez 256 próbek. Nagrywana ścieżka słyszy w zakresie wejście,
      poza nim swoje nagranie (z tymi samymi przejściami), więc odsłuch brzmi jak wynik.
      Wybór starszego podejścia w menu ścieżki cofa wstawkę.
      ✅ Testy: składanie warstw, zachowanie mocy w przejściach, odtwarzanie wstawki

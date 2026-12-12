@@ -59,7 +59,7 @@ pub enum Command {
     Stop,
     /// Moves the position, frames on the timeline (stops a recording first).
     Locate(u64),
-    /// Punch-in range `from..to` (timeline frames), or `None`. While playing, armed
+    /// Punch-in range `from..to` (timeline frames), or `None`. While recording, armed
     /// tracks with a recording play it outside the range and their input inside it
     /// (crossfaded at the edges, like the result will sound); they are recorded throughout.
     Punch(Option<(u64, u64)>),

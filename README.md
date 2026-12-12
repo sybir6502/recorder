@@ -81,8 +81,9 @@ Okno:
 - **Na górze**: transport - ⏮ (na początek), ▶/■ (odtwarzanie, spacja), Nagrywaj (R),
   zegar utworu; pod spodem suwak osi czasu (przeciągnięcie przewija); stan wejść
   sieciowych i ostrzeżenia. Nagrywaj w stopie zaczyna od bieżącego miejsca i od razu
-  odtwarza to, co już nagrane - tak się dogrywa kolejne ścieżki. Ścieżka z nagraniem
-  gra je, uzbrojona słychać na żywo.
+  odtwarza to, co już nagrane - tak się dogrywa kolejne ścieżki. Jak w magnetofonie:
+  przy odtwarzaniu ścieżki grają swoje nagrania (także uzbrojone), a wejście na żywo
+  słychać w stopie i na nagrywanych ścieżkach podczas nagrywania.
 - **Wstawka** (punch-in): „Od tu” (I) i „Do tu” (O) ustawiają zakres w bieżącym miejscu,
   przycisk z czasami go włącza i wyłącza (zakres widać na osi czasu na czerwono).
   Nagrywaj zaczyna wtedy 2 s przed zakresem i kończy 0,5 s po nim; uzbrojone ścieżki
