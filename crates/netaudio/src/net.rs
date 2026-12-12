@@ -225,6 +225,7 @@ impl SendWorker {
                     ch_count: cl as u8,
                     format: self.cfg.format,
                     flags: 0,
+                    block: frames as u16,
                 };
                 self.seq = self.seq.wrapping_add(1);
                 if let Some(len) = packet::encode_audio(&h, &self.packet, &mut self.buf) {

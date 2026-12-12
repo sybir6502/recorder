@@ -41,7 +41,7 @@ struct Args {
     /// Liczba wyjść (kanałów odbieranych); 0 = bez odbioru.
     #[arg(long, default_value_t = 2)]
     outputs: usize,
-    /// Bufor odbioru ponad najszybsze pakiety, ms. Musi pokryć pakiet nadawcy i wahania sieci.
+    /// Zapas bufora odbioru na wahania sieci, ms. Blok nadawcy i własny blok są doliczane same.
     #[arg(long, default_value_t = 4.0)]
     buffer_ms: f64,
     /// Format próbek: f32 albo s24.
@@ -215,7 +215,7 @@ fn main() -> Result<()> {
     }
     if args.outputs > 0 {
         println!(
-            "  odbieram na {} → {} wyjść, bufor {:.1} ms ({} ramek)",
+            "  odbieram na {} → {} wyjść, zapas na wahania sieci {:.1} ms ({} ramek)",
             args.listen, args.outputs, args.buffer_ms, target
         );
     }

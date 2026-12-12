@@ -5,7 +5,7 @@ pub const VERSION: u8 = 1;
 /// Largest datagram we send: Ethernet MTU 1500 minus IPv4 (20) and UDP (8) headers.
 pub const MAX_DATAGRAM: usize = 1472;
 pub const HEADER_LEN: usize = 12;
-pub const AUDIO_HEADER_LEN: usize = 40;
+pub const AUDIO_HEADER_LEN: usize = 44;
 pub const MAX_PAYLOAD: usize = MAX_DATAGRAM - AUDIO_HEADER_LEN;
 pub const MAX_FRAMES: usize = 1024;
 pub const MAX_CHANNELS: usize = 64;
@@ -70,6 +70,9 @@ pub struct AudioHeader {
     pub ch_count: u8,
     pub format: SampleFormat,
     pub flags: u8,
+    /// Frames per block at the sender (one JACK period). A block may be split into
+    /// several packets; the receiver needs the whole block's size to size its buffer.
+    pub block: u16,
 }
 
 /// A decoded audio packet: header plus samples converted to f32, interleaved
@@ -97,6 +100,7 @@ impl AudioChunk {
             ch_count: 0,
             format: SampleFormat::F32,
             flags: 0,
+            block: 0,
         },
         arrival_ns: 0,
         samples: [0.0; MAX_PACKET_SAMPLES],
@@ -174,6 +178,8 @@ pub fn encode_audio(h: &AudioHeader, samples: &[f32], buf: &mut [u8]) -> Option<
     buf[37] = h.format.code();
     buf[38] = h.flags;
     buf[39] = 0;
+    buf[40..42].copy_from_slice(&h.block.to_le_bytes());
+    buf[42..44].copy_from_slice(&[0, 0]);
     let out = &mut buf[AUDIO_HEADER_LEN..len];
     match h.format {
         SampleFormat::F32 => {
@@ -244,6 +250,7 @@ pub fn decode(b: &[u8], chunk: &mut AudioChunk) -> Result<Decoded, DecodeError> 
                 ch_count: b[36],
                 format,
                 flags: b[38],
+                block: u16::from_le_bytes([b[40], b[41]]),
             };
             if !valid_layout(h.frames, h.channels, h.ch_first, h.ch_count) {
                 return Err(DecodeError::BadHeader);
@@ -304,6 +311,7 @@ mod tests {
             ch_count,
             format,
             flags: 0,
+            block: 256,
         }
     }
 
@@ -313,7 +321,7 @@ mod tests {
         let samples: Vec<f32> = (0..320).map(|i| (i as f32 * 0.01).sin()).collect();
         let mut buf = [0u8; MAX_DATAGRAM];
         let len = encode_audio(&h, &samples, &mut buf).unwrap();
-        assert_eq!(len, 40 + 320 * 4);
+        assert_eq!(len, AUDIO_HEADER_LEN + 320 * 4);
         let mut c = Box::new(AudioChunk::EMPTY);
         assert_eq!(decode(&buf[..len], &mut c), Ok(Decoded::Audio));
         assert_eq!(c.header, h);
@@ -369,7 +377,7 @@ mod tests {
         b[35] = 7; // ch_first + ch_count > channels
         assert_eq!(decode(&b[..len], &mut c), Err(DecodeError::BadHeader));
         let mut b = buf;
-        b[40..44].copy_from_slice(&f32::NAN.to_le_bytes());
+        b[44..48].copy_from_slice(&f32::NAN.to_le_bytes());
         decode(&b[..len], &mut c).unwrap();
         assert_eq!(c.data()[0], 0.0);
         // Every truncation of a valid packet is either an error or never panics.

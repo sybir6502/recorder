@@ -42,12 +42,14 @@ Nagłówek wspólny (12 bajtów):
 | 37 | `format` | 0 = f32, 1 = s24 (3 bajty, ze znakiem) |
 | 38 | `flags` | bit 0: retransmisja |
 | 39 | - | zarezerwowane (0) |
-| 40- | dane | `frames × ch_count` próbek, ramka po ramce (przeplatane) |
+| 40-41 | `block` | ramki w bloku nadawcy (okres JACK); blok może przyjść w kilku pakietach |
+| 42-43 | - | zarezerwowane (0) |
+| 44- | dane | `frames × ch_count` próbek, ramka po ramce (przeplatane) |
 
 Pakiet jest odrzucany, jeśli rozmiar danych nie zgadza się z nagłówkiem, `ch_first + ch_count
 > channels` albo `frames`/`channels` są poza zakresem.
 
-Mieści się: f32 - 358 próbek (np. 64 ramki × 5 kanałów), s24 - 477 próbek (64 × 7).
+Mieści się: f32 - 357 próbek (np. 64 ramki × 5 kanałów), s24 - 476 próbek (64 × 7).
 Większe bloki nadajnik dzieli na grupy kanałów.
 
 ### Nack (`kind` = 2) - etap 7
@@ -77,8 +79,10 @@ znaczniki czasu w strumieniu.
   Czas bloków odbiorcy przechodzi przez filtr DLL (0,1 Hz), żeby spóźnione budzenie
   callbacku nie wyglądało jak zmiana wypełnienia. W symulacji: dryf ±150 ppm, wahania 2 ms,
   budzenie ±1 ms → `ratio` w granicach ±12 ppm (0,02 centa).
-- **Bufor (`target`)** liczy się od najszybszych pakietów: musi pokryć pakiet nadawcy i
-  wahania sieci. Dodane opóźnienie ≈ `target` − pół pakietu + 16 ramek interpolatora.
+- **Bufor** = zapas na wahania sieci (`--buffer-ms`) + blok nadawcy (`block`) + własny
+  blok odbiorcy - liczony od najszybszych pakietów, więc bufor nie wysycha między
+  pakietami przy dowolnych okresach JACK po obu stronach. Dodane opóźnienie ≈ bufor −
+  pół bloku nadawcy + 16 ramek interpolatora.
 - **Xrun odbiorcy**: pominięte cykle (luka w zegarze ramek) przesuwają odtwarzanie
   (`Receiver::skip`), żeby nie zbierać opóźnienia.
 - **Utrata**: brakujące ramki to cisza (ukrywanie strat - później). Duży skok znaczników

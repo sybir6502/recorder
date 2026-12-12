@@ -87,6 +87,7 @@ fn chunk(stream: u32, seq: u32, ts: u64, frames: usize, channels: usize) -> Audi
         ch_count: channels as u8,
         format: SampleFormat::F32,
         flags: 0,
+        block: frames as u16,
     };
     for f in 0..frames {
         for ch in 0..channels {
@@ -203,8 +204,9 @@ fn locks_to_a_drifting_sender_clock() {
             "drift {drift}: ratio {lo}..{hi}"
         );
         let (flo, fhi) = range(&run.fills);
+        let t = run.rx.target() as f64;
         assert!(
-            flo > 256.0 - 24.0 && fhi < 256.0 + 24.0,
+            flo > t - 24.0 && fhi < t + 24.0,
             "drift {drift}: fill {flo}..{fhi}"
         );
         assert_eq!(run.underruns_after_warmup, 0, "drift {drift}");
@@ -279,11 +281,14 @@ fn starts_over_on_a_new_stream_or_clock_jump() {
             rx.process(&mut [&mut out[..]], BLOCK, 0)
         })
     };
+    // Buffer: margin + one packet + one output block.
+    let target = 128 + BLOCK + BLOCK;
     let p = play(&mut rx, &chunk(1, 0, 10_000, BLOCK, 1)).unwrap();
-    assert_eq!(p.pos, (10_000 + BLOCK - 128 - interp::HALF) as f64);
+    assert_eq!(rx.target(), target as u64);
+    assert_eq!(p.pos, (10_000 + BLOCK - target - interp::HALF) as f64);
     // Far ahead: resync to it.
     let p = play(&mut rx, &chunk(1, 1, 900_000, BLOCK, 1)).unwrap();
-    assert_eq!(p.pos, (900_000 + BLOCK - 128 - interp::HALF) as f64);
+    assert_eq!(p.pos, (900_000 + BLOCK - target - interp::HALF) as f64);
     assert_eq!(stats.snapshot().resyncs, 1);
     // A new stream starts from scratch even with an older clock.
     let p = play(&mut rx, &chunk(2, 0, 50, BLOCK, 1)).unwrap();
@@ -416,5 +421,37 @@ fn skipped_cycles_advance_playback() {
     let a = rx.process(&mut [&mut out[..]], BLOCK, 0).unwrap();
     assert_no_alloc(|| rx.skip(3 * BLOCK as u64));
     let b = rx.process(&mut [&mut out[..]], BLOCK, 0).unwrap();
-    assert_eq!(b.pos - a.pos, (4 * BLOCK) as f64);
+    assert!((b.pos - a.pos - 4.0 * BLOCK as f64 * rx.ratio()).abs() < 0.01);
+}
+
+/// The bug seen with PipeWire's default 1024-frame period: packets far bigger than the
+/// jitter margin must not starve the buffer.
+#[test]
+fn big_sender_packets_do_not_starve_a_small_margin() {
+    let stats = Arc::new(Stats::default());
+    let mut rx = Receiver::new(ReceiverConfig::new(1, FS, 192), stats.clone());
+    let mut out = vec![0.0f32; 256];
+    let packet = 1024;
+    let mut next_packet = 0u64;
+    for k in 0..2000u64 {
+        let now = k * 256;
+        // A packet becomes available once its last frame was captured.
+        while (next_packet + 1) * packet <= now {
+            // Too big for one datagram: the sender splits the block into four packets.
+            for part in 0..4u64 {
+                let ts = next_packet * packet + part * 256;
+                let mut c = chunk(1, (next_packet * 4 + part) as u32, ts, 256, 1);
+                c.header.block = packet as u16;
+                c.arrival_ns = (next_packet + 1) * packet * 1_000_000_000 / FS as u64;
+                rx.push(&c);
+            }
+            next_packet += 1;
+        }
+        rx.process(&mut [&mut out[..]], 256, now * 1_000_000_000 / FS as u64);
+    }
+    let s = stats.snapshot();
+    assert_eq!(rx.target(), 192 + 1024 + 256);
+    assert_eq!(s.resyncs, 0);
+    // Only the very first blocks (before the target grew to a full packet) may starve.
+    assert!(s.underrun_frames < 2048, "{}", s.underrun_frames);
 }

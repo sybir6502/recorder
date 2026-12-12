@@ -14,8 +14,9 @@ pub struct ReceiverConfig {
     /// Output channels; stream channels beyond these are dropped, missing ones are silent.
     pub channels: usize,
     pub sample_rate: u32,
-    /// Frames kept buffered beyond what the interpolator needs. Must cover network jitter
-    /// plus the sender's packet size. Total added latency ≈ `target + HALF` frames.
+    /// Safety margin for network jitter, frames. The receiver adds the sender's largest
+    /// packet and its own block size to it (see [`Receiver::target`]), so the buffer never
+    /// runs dry between packets whatever the periods at both ends.
     pub target_frames: u32,
     /// Ring size in frames (rounded up to a power of two). Bounds how far ahead packets
     /// may be accepted.
@@ -139,6 +140,9 @@ pub struct Receiver {
     kp: f64,
     ki: f64,
     stats: Arc<Stats>,
+    /// Largest sender block of the current stream and our last block size, frames.
+    max_packet: u64,
+    block: u64,
 }
 
 impl Receiver {
@@ -173,6 +177,8 @@ impl Receiver {
             kp: 2.0 * DAMPING * wn / fs,
             ki: wn * wn / fs,
             stats,
+            max_packet: 0,
+            block: 0,
         }
     }
 
@@ -182,6 +188,12 @@ impl Receiver {
 
     pub fn is_running(&self) -> bool {
         self.running
+    }
+
+    /// Buffer the rate control holds: the jitter margin plus the sender's largest packet
+    /// plus our own block, frames. Added latency ≈ `target - packet / 2 + HALF`.
+    pub fn target(&self) -> u64 {
+        self.cfg.target_frames as u64 + self.max_packet + self.block
     }
 
     /// Current playback rate (sender frames per output frame).
@@ -205,9 +217,9 @@ impl Receiver {
     /// Restarts playback so that the buffer holds exactly the target, ending at `end`.
     fn sync_to(&mut self, end: u64) {
         self.newest = end;
-        self.pos_i = end.saturating_sub(HALF as u64 + self.cfg.target_frames as u64);
+        self.pos_i = end.saturating_sub(HALF as u64 + self.target());
         self.pos_f = 0.0;
-        self.fill_avg = self.cfg.target_frames as f64;
+        self.fill_avg = self.target() as f64;
         self.peak_cur = f64::MIN;
         self.peak_prev = f64::MIN;
         self.peak_left = PEAK_WINDOW;
@@ -226,6 +238,19 @@ impl Receiver {
             // A new sender (or a restarted one): forget the old clock entirely.
             self.running = false;
             self.integ = 0.0;
+        }
+        if !self.running || h.stream != self.stream {
+            self.max_packet = 0;
+        }
+        // The sender's whole block (it may come split into several packets).
+        let block = (h.block as u64).max(frames);
+        if block > self.max_packet && block <= crate::packet::MAX_FRAMES as u64 {
+            // A bigger packet than any so far: the buffer must hold one more of them.
+            let grow = block - self.max_packet;
+            self.max_packet = block;
+            if self.running {
+                self.pos_i = self.pos_i.saturating_sub(grow);
+            }
         }
         if !self.running {
             self.clear_ring();
@@ -288,6 +313,14 @@ impl Receiver {
     ) -> Option<Playout> {
         // The block clock keeps running while idle so it is settled when a stream starts.
         let now = self.clock.tick(now_ns, frames, self.cfg.sample_rate);
+        if frames as u64 > self.block {
+            // Bigger blocks need a bigger buffer: back off the read position once.
+            let grow = frames as u64 - self.block;
+            self.block = frames as u64;
+            if self.running {
+                self.pos_i = self.pos_i.saturating_sub(grow);
+            }
+        }
         if !self.running {
             for o in outs.iter_mut() {
                 o[..frames].fill(0.0);
@@ -296,7 +329,7 @@ impl Receiver {
         }
         let fs = self.cfg.sample_rate as f64;
         let dt = frames as f64 / fs;
-        let target = self.cfg.target_frames as f64;
+        let target = self.target() as f64;
         let fill = self.fill();
 
         if fill < -IDLE_SECONDS * fs {
@@ -327,7 +360,7 @@ impl Receiver {
         if peak > f64::MIN {
             self.fill_avg += (peak - self.fill_avg) * (1.0 - (-dt / FILL_TAU).exp());
         }
-        let threshold = target.max(128.0);
+        let threshold = (self.cfg.target_frames as u64 + self.max_packet).max(128) as f64;
         if fill >= 0.0 && (self.fill_avg - target).abs() > threshold {
             // Persistently far off (a stall, an xrun at either end): jump instead of
             // slowly pulling the rate for many seconds.

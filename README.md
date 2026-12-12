@@ -34,8 +34,9 @@ Komputer B (192.168.1.20) odwrotnie:
 pw-jack target/release/lanbridge --send 192.168.1.10:9500 --inputs 2
 ```
 
-Opcje: `--listen 0.0.0.0:9500` (adres odbioru), `--outputs 2`, `--buffer-ms 4` (bufor
-odbioru - zwiększ przy brakach ramek albo na Wi-Fi), `--format f32|s24`,
+Opcje: `--listen 0.0.0.0:9500` (adres odbioru), `--outputs 2`, `--buffer-ms 4` (zapas
+bufora na wahania sieci - zwiększ przy brakach ramek albo na Wi-Fi; blok nadawcy i własny
+są doliczane same), `--format f32|s24`,
 `--latency <próbki>` (opóźnienie wejście+wyjście do pola `heard`; domyślnie wg JACK),
 `--name`, `--no-connect`, `--quiet`.
 
