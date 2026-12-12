@@ -38,6 +38,35 @@ pub struct Take {
     /// Where the take starts on the timeline, frames.
     #[serde(default)]
     pub start: u64,
+    /// A punch-in: the take plays only in its range, over the recording below it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub punch: Option<Punch>,
+}
+
+/// Where a punch-in take plays and what it was laid over.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Punch {
+    /// Range on the timeline, frames.
+    pub from: u64,
+    pub to: u64,
+    /// Per recorded track (in the order of `Take::tracks`): the take it was laid over.
+    #[serde(default)]
+    pub over: Vec<Option<u32>>,
+}
+
+/// The punch-in range set on the timeline (frames) and whether recording uses it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PunchRange {
+    pub on: bool,
+    pub from: u64,
+    pub to: u64,
+}
+
+impl PunchRange {
+    /// The range, when it is on and not empty.
+    pub fn active(&self) -> Option<(u64, u64)> {
+        (self.on && self.from < self.to).then_some((self.from, self.to))
+    }
 }
 
 /// The engineer's corrections to a musician's monitor mix (the network input on `port`).
@@ -69,6 +98,9 @@ pub struct Session {
     /// track plays its latest recording.
     #[serde(default)]
     pub clips: Vec<Option<u32>>,
+    /// The punch-in range.
+    #[serde(default)]
+    pub punch: PunchRange,
     /// Mixer settings of tracks 1-16 (missing: stereo network pairs panned apart).
     #[serde(default)]
     pub mix: Vec<Strip>,
@@ -105,7 +137,8 @@ impl Default for Session {
                 .collect(),
             buffer_ms: default_buffer_ms(),
             takes: Vec::new(),
-            clips: Vec::new(),
+            clips: vec![None; TRACKS],
+            punch: PunchRange::default(),
             mix: Vec::new(),
             master: Master::default(),
             effects: Effects::default(),
@@ -191,16 +224,43 @@ impl Session {
         self.track_takes(track).find(|t| t.number == number)
     }
 
+    /// The takes `track` (0-based) plays, bottom first: its recording and, for a
+    /// punch-in, the takes below it.
+    pub fn layers(&self, track: usize) -> Vec<&Take> {
+        let mut out = Vec::new();
+        let mut take = self.clip(track);
+        while let Some(t) = take {
+            out.push(t);
+            // Only older takes lie below (no loops from hand-edited files).
+            let below = t.punch.as_ref().and_then(|p| {
+                let i = t.tracks.iter().position(|&k| k == track + 1)?;
+                p.over.get(i).copied().flatten()
+            });
+            take = below
+                .filter(|&n| n < t.number)
+                .and_then(|n| self.track_takes(track).find(|x| x.number == n));
+        }
+        out.reverse();
+        out
+    }
+
     /// The tracks' recordings for the engine, from takes numbered up to `playable`
     /// (later ones may still be being written).
     pub fn engine_clips(&self, dir: &Path, playable: u32) -> Vec<Option<Clip>> {
         (0..TRACKS)
             .map(|track| {
-                let take = self.clip(track).filter(|t| t.number <= playable)?;
-                Some(Clip {
-                    path: engine::track_file(&engine::take_dir(dir, take.number), track),
-                    start: take.start,
-                })
+                let mut clip = Clip::default();
+                for t in self.layers(track) {
+                    if t.number > playable {
+                        continue;
+                    }
+                    let path = engine::track_file(&engine::take_dir(dir, t.number), track);
+                    match &t.punch {
+                        Some(p) => clip.overlay(path, t.start, p.from, p.to),
+                        None => clip = Clip::whole(path, t.start),
+                    }
+                }
+                (!clip.segments.is_empty()).then_some(clip)
             })
             .collect()
     }
@@ -208,7 +268,7 @@ impl Session {
     /// End of the last recording on the timeline, frames.
     pub fn length(&self, sample_rate: u32) -> u64 {
         (0..TRACKS)
-            .filter_map(|t| self.clip(t))
+            .flat_map(|t| self.layers(t))
             .map(|t| t.start + (t.seconds * sample_rate as f64) as u64)
             .max()
             .unwrap_or(0)
@@ -441,6 +501,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let (mut s, created) = Session::open(&dir).unwrap();
         assert!(created);
+        assert_eq!(s.clips, [None; TRACKS]);
         s.mix[4].eq.bands[2].gain_db = -4.5;
         s.effects.reverb.time_s = 3.2;
         s.effects.returns[engine::REVERB].fader_db = -4.0;
@@ -455,6 +516,7 @@ mod tests {
             seconds: 12.5,
             tracks: vec![1, 3],
             start: 0,
+            punch: None,
         });
         s.complete_clips();
         s.save(&dir).unwrap();
@@ -523,6 +585,7 @@ mod tests {
             seconds: 2.0,
             tracks,
             start,
+            punch: None,
         };
         let mut s = Session {
             takes: vec![
@@ -539,11 +602,9 @@ mod tests {
         assert_eq!(s.length(48_000), 3 * 48_000);
         let dir = Path::new("/s");
         let clips = s.engine_clips(dir, 3);
-        assert_eq!(
-            clips[0].as_ref().unwrap().path,
-            dir.join("take-003/track-01.wav")
-        );
-        assert_eq!(clips[2].as_ref().unwrap().start, 48_000);
+        let seg = |c: &Option<Clip>| c.as_ref().unwrap().segments[0].clone();
+        assert_eq!(seg(&clips[0]).path, dir.join("take-003/track-01.wav"));
+        assert_eq!(seg(&clips[2]).start, 48_000);
         assert!(clips[3].is_none());
         // Take 3 is still being written: track 1 has nothing to play yet.
         assert!(s.engine_clips(dir, 2)[0].is_none());
@@ -552,5 +613,25 @@ mod tests {
         s.clips[1] = Some(2);
         s.complete_clips();
         assert_eq!(&s.clips[..2], &[Some(1), None]);
+        // Take 4 punched track 1 in over take 1: both play, take 4 in its range.
+        s.takes.push(Take {
+            punch: Some(Punch {
+                from: 30_000,
+                to: 60_000,
+                over: vec![Some(1)],
+            }),
+            ..take(4, vec![1], 20_000)
+        });
+        s.clips[0] = Some(4);
+        assert_eq!(
+            s.layers(0).iter().map(|t| t.number).collect::<Vec<_>>(),
+            [1, 4]
+        );
+        let c = s.engine_clips(dir, 4)[0].clone().unwrap();
+        let got: Vec<_> = c.segments.iter().map(|g| (g.from, g.to)).collect();
+        assert_eq!(got, [(0, 30_000), (30_000, 60_000), (60_000, u64::MAX)]);
+        assert_eq!(c.segments[1].path, dir.join("take-004/track-01.wav"));
+        // Until take 4 is written, take 1 plays alone.
+        assert_eq!(s.engine_clips(dir, 3)[0].clone().unwrap().segments.len(), 1);
     }
 }

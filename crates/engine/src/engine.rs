@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 use crate::mix::{Buses, FX_BUSES, FxSet, MONITORS, MasterState, ReturnState, StripState};
 use crate::{Command, Config, GAP_MAX, Msg, Status, TRACKS, gap_marker, note};
-use crate::{PlayShared, ReverbUnit, Seek, Swap};
+use crate::{PlayShared, ReverbUnit, Seek, Swap, segment_gain};
 
 /// Longest piece of a host block processed at once.
 const CHUNK: usize = 8192;
@@ -132,6 +132,9 @@ pub struct Engine {
     take_start: u64,
     /// Sanitised copy of one input block.
     block: Vec<f32>,
+    /// A track's recording, for armed tracks in a punch-in.
+    clip_block: Vec<f32>,
+    punch: Option<(u64, u64)>,
     strips: Vec<StripState>,
     master: MasterState,
     buses: Buses,
@@ -172,6 +175,8 @@ impl Engine {
             take: cfg.first_take.max(1) - 1,
             take_start: 0,
             block: vec![0.0; CHUNK],
+            clip_block: vec![0.0; CHUNK],
+            punch: None,
             strips: (0..TRACKS)
                 .map(|_| StripState::new(cfg.sample_rate))
                 .collect(),
@@ -243,6 +248,7 @@ impl Engine {
                     self.cue(false);
                 }
             }
+            Command::Punch(p) => self.punch = p.filter(|(from, to)| from < to),
             Command::Strip { track, strip } if track < TRACKS => {
                 self.strips[track].set(&strip);
                 let soloing = self.strips.iter().any(|s| s.settings.solo);
@@ -515,8 +521,18 @@ impl Engine {
         // While playing, a track with a clip plays it, unless it is armed: then it hears
         // its input and its clip's samples are dropped to stay in step.
         let clip = self.play.plays(track);
+        // In a punch-in range, armed tracks still hear their recording around it.
+        let punch = self.punch.filter(|_| clip && t.armed);
         if clip && t.armed {
-            self.play.skip(track, n);
+            match punch {
+                Some(_) => {
+                    let missing = self.play.read(track, &mut self.clip_block[..n]);
+                    self.status
+                        .play_underruns
+                        .fetch_add(missing as u64, Relaxed);
+                }
+                None => self.play.skip(track, n),
+            }
         }
         let from_clip = clip && !t.armed;
         let src = t
@@ -547,6 +563,18 @@ impl Engine {
         }
         if let Some(r) = t.rec {
             self.record(track, r, n);
+        }
+        if let Some((from, to)) = punch
+            && src.is_some()
+        {
+            let at = self.position + at as u64;
+            let clip = &self.clip_block[..n];
+            for (i, (d, &c)) in self.block[..n].iter_mut().zip(clip).enumerate() {
+                let pos = at + i as u64;
+                let live = segment_gain(pos, from, to);
+                let below = segment_gain(pos, 0, from) + segment_gain(pos, to, u64::MAX);
+                *d = *d * live + c * below;
+            }
         }
         if audible {
             // Recording took the dry signal; now the block becomes the mix.

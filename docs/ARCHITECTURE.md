@@ -206,6 +206,16 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
      ze źródłem z dokładnością do 42 próbek (< 1 ms, korelacja 0,997); odchyłka powoli
      rośnie w trakcie podejścia, bo regulatory buforów odbioru po obu stronach dociągają
      wypełnienie do celu, a kompensacja jest mierzona na starcie.
-   - 7b. Punch-in/out: nagrywanie fragmentu w zaznaczonym zakresie.
+   - 7b. Punch-in/out (wstawka): nagrywanie fragmentu w zaznaczonym zakresie.
+     Nagrywanie rusza 2 s przed zakresem i zatrzymuje się 0,5 s po nim; plik podejścia
+     obejmuje całość (zapas na przejścia), a w sesji podejście pamięta zakres i nagranie,
+     na które je nałożono (`Take.punch`). Nagranie ścieżki to warstwy: `engine::Clip`
+     jest listą odcinków plików, a `Clip::overlay` wycina pod wstawką; na granicach
+     przejście równej mocy przez 256 próbek. Uzbrojona ścieżka słyszy w zakresie wejście,
+     poza nim swoje nagranie (z tymi samymi przejściami), więc odsłuch brzmi jak wynik.
+     Wybór starszego podejścia w menu ścieżki cofa wstawkę.
+     ✅ Testy: składanie warstw, zachowanie mocy w przejściach, odtwarzanie wstawki
+     z przejściami i odsłuch wokół zakresu co do próbki; w oknie: zapis wstawki,
+     samoczynny stop, pasek zakresu na osi czasu.
    - 7c. Eksport miksu do pliku.
    - 7d. NACK: bezstratne uzupełnianie nagrań z sieci.

@@ -667,10 +667,7 @@ fn plays_clips_on_the_timeline_and_locates() {
     write_wav(&path, &clip);
     let start = 1000u64;
     let mut clips = vec![None; TRACKS];
-    clips[0] = Some(Clip {
-        path: path.clone(),
-        start,
-    });
+    clips[0] = Some(Clip::whole(path.clone(), start));
     control.set_clips(&clips);
     control.send(Command::Strip {
         track: 0,
@@ -756,10 +753,7 @@ fn overdub_records_new_tracks_from_where_playback_starts() {
             }
             // Take 2: track 1 plays its recording, track 2 is recorded from frame 3200.
             let mut clips = vec![None; TRACKS];
-            clips[0] = Some(Clip {
-                path: track_file(&take_dir(&dir, 1), 0),
-                start: 0,
-            });
+            clips[0] = Some(Clip::whole(track_file(&take_dir(&dir, 1), 0), 0));
             rig.control.set_clips(&clips);
             rig.send(Command::Arm {
                 track: 0,
@@ -830,4 +824,148 @@ fn numbering_continues_after_earlier_takes() {
     assert_eq!(rig.control.status.last_take_written.load(Relaxed), 7);
     assert_eq!(read(&track_file(&take_dir(&dir, 7), 0)).len(), 10 * BLOCK);
     assert!(!take_dir(&dir, 1).exists());
+}
+
+#[test]
+fn punch_ins_replace_a_range_of_the_recording_below() {
+    let base = Clip::whole("a".into(), 0);
+    let mut c = base.clone();
+    c.overlay("b".into(), 50, 100, 200);
+    c.overlay("c".into(), 150, 180, 300);
+    let got: Vec<_> = c
+        .segments
+        .iter()
+        .map(|s| (s.path.to_str().unwrap(), s.start, s.from, s.to))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("a", 0, 0, 100),
+            ("b", 50, 100, 180),
+            ("c", 150, 180, 300),
+            ("a", 0, 300, u64::MAX)
+        ]
+    );
+    // The crossfades keep the power: what fades out and what fades in.
+    for pos in 0..400 {
+        let out = segment_gain(pos, 0, 200);
+        let inn = segment_gain(pos, 200, u64::MAX);
+        assert!((out * out + inn * inn - 1.0).abs() < 1e-5, "{pos}");
+    }
+    assert_eq!(segment_gain(200 - CROSSFADE / 2, 0, 200), 1.0);
+    assert_eq!(segment_gain(200 + CROSSFADE / 2, 0, 200), 0.0);
+    assert_eq!(segment_gain(10, 0, 200), 1.0);
+}
+
+/// Plays from 0 until `frames` timeline frames went by; the left output by timeline frame
+/// (the limiter's delay taken out).
+fn play_left(
+    engine: &mut Engine,
+    control: &mut Control,
+    inputs: &[&[f32]],
+    frames: u64,
+) -> Vec<f32> {
+    let lat = engine.output_latency();
+    let status = control.status.clone();
+    control.send(Command::Locate(0));
+    control.send(Command::Play);
+    let mut out = Vec::new();
+    let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+    for _ in 0..20_000 {
+        let before = status.timeline.load(Relaxed);
+        assert_no_alloc(|| engine.process(inputs, &mut [&mut l[..], &mut r[..]], BLOCK));
+        if status.timeline.load(Relaxed) == before {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            continue;
+        }
+        out.extend_from_slice(&l);
+        if out.len() as u64 >= frames + lat as u64 {
+            control.send(Command::Stop);
+            return out[lat..].to_vec();
+        }
+    }
+    panic!("playback did not start");
+}
+
+#[test]
+fn plays_punch_ins_over_the_recording_with_crossfades() {
+    let dir = temp_dir("punch");
+    let Parts {
+        mut engine,
+        mut control,
+        reader,
+        ..
+    } = new(Config::new(FS, 0, dir.clone()));
+    let (a, b) = (0.01f32, 0.02f32);
+    write_wav(&dir.join("a.wav"), &[a; 20_000]);
+    // The punch-in take was recorded from 3000 (pre-roll) to 12000.
+    write_wav(&dir.join("b.wav"), &[b; 9000]);
+    let mut clip = Clip::whole(dir.join("a.wav"), 0);
+    clip.overlay(dir.join("b.wav"), 3000, 5000, 9000);
+    let mut clips = vec![None; TRACKS];
+    clips[0] = Some(clip);
+    control.set_clips(&clips);
+    control.send(Command::Strip {
+        track: 0,
+        strip: Strip {
+            pan: -1.0,
+            ..Strip::default()
+        },
+    });
+    with_reader(reader, || {
+        let out = play_left(&mut engine, &mut control, &[], 16_000);
+        for (p, &y) in out.iter().enumerate().take(16_000).skip(2048) {
+            // (The first frames: the pan glides to the left.)
+            let p = p as u64;
+            let ga = segment_gain(p, 0, 5000) + segment_gain(p, 9000, u64::MAX);
+            let want = a * ga + b * segment_gain(p, 5000, 9000);
+            assert!((y - want).abs() < 1e-6, "at {p}: {y} != {want}");
+        }
+        assert!((out[4000] - a).abs() < 1e-6 && (out[7000] - b).abs() < 1e-6);
+        assert!((out[12_000] - a).abs() < 1e-6);
+    });
+    assert_eq!(control.status.play_underruns.load(Relaxed), 0);
+}
+
+#[test]
+fn armed_tracks_hear_their_recording_around_the_punch_in() {
+    let dir = temp_dir("punch-monitor");
+    let Parts {
+        mut engine,
+        mut control,
+        reader,
+        ..
+    } = new(Config::new(FS, 1, dir.clone()));
+    let (a, live) = (0.01f32, 0.03f32);
+    write_wav(&dir.join("a.wav"), &[a; 20_000]);
+    let mut clips = vec![None; TRACKS];
+    clips[0] = Some(Clip::whole(dir.join("a.wav"), 0));
+    control.set_clips(&clips);
+    control.send(Command::Assign {
+        track: 0,
+        input: Some(0),
+    });
+    control.send(Command::Arm {
+        track: 0,
+        armed: true,
+    });
+    control.send(Command::Strip {
+        track: 0,
+        strip: Strip {
+            pan: -1.0,
+            ..Strip::default()
+        },
+    });
+    control.send(Command::Punch(Some((4096, 8192))));
+    let input = vec![live; BLOCK];
+    with_reader(reader, || {
+        let out = play_left(&mut engine, &mut control, &[&input[..]], 12_000);
+        for (p, &y) in out.iter().enumerate().take(12_000).skip(2048) {
+            // (The first frames: the pan glides to the left.)
+            let p = p as u64;
+            let ga = segment_gain(p, 0, 4096) + segment_gain(p, 8192, u64::MAX);
+            let want = a * ga + live * segment_gain(p, 4096, 8192);
+            assert!((y - want).abs() < 1e-6, "at {p}: {y} != {want}");
+        }
+    });
 }
