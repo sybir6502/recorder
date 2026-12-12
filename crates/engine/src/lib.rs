@@ -31,7 +31,7 @@ pub use mix::{
 };
 
 use dsp::{ReverbSettings, ReverbUnit};
-pub use reader::Reader;
+pub use reader::{Reader, read_peaks};
 pub use writer::{Writer, take_dir, track_file};
 
 /// Number of tracks.
@@ -59,10 +59,13 @@ pub enum Command {
     Stop,
     /// Moves the position, frames on the timeline (stops a recording first).
     Locate(u64),
-    /// Punch-in range `from..to` (timeline frames), or `None`. While playing, armed
+    /// Punch-in range `from..to` (timeline frames), or `None`. While recording, armed
     /// tracks with a recording play it outside the range and their input inside it
     /// (crossfaded at the edges, like the result will sound); they are recorded throughout.
     Punch(Option<(u64, u64)>),
+    /// The next take gets this number (e.g. 1 after the session's takes were removed).
+    /// Ignored while a take is being recorded.
+    NextTake(u32),
     /// Mixer settings of a track.
     Strip { track: usize, strip: Strip },
     /// Mixer settings of the master bus.

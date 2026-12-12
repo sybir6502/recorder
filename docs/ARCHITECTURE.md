@@ -191,10 +191,12 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
    - 5d. Wstawki (`dsp`, od razu dla loopera): chorus, flanger, phaser, tremolo, overdrive.
 6. Integracja z looperem (tempo i transport z recordera, pętle na osobnych ścieżkach).
 7. Magnetofon w pełni: odtwarzanie i dogrywanie, punch-in, eksport, bezstratne
-   uzupełnianie nagrań (NACK). Decyzje: jedna oś czasu („jak magnetofon”); każda ścieżka
-   ma bieżące nagranie (domyślnie ostatnie), starsze podejścia zostają na dysku i można
-   je wybrać; odsłuch automatyczny - przy odtwarzaniu ścieżka z nagraniem gra je,
-   uzbrojona słychać na żywo, w stopie wszystko na żywo.
+   uzupełnianie nagrań (NACK). Decyzje: jedna oś czasu („jak magnetofon”); nagrania ścieżki
+   to bloki na osi (od 7c; wcześniej jedno bieżące nagranie), starsze podejścia zostają
+   na dysku i można je wstawić z powrotem; odsłuch automatyczny jak w magnetofonie (auto-input) - przy odtwarzaniu
+   ścieżka z nagraniem gra je (także uzbrojona), nagrywana ścieżka słychać na żywo,
+   w stopie wszystko na żywo. (Pierwsza wersja dawała uzbrojonym ścieżkom wejście już
+   przy odtwarzaniu - w próbie wyglądało to, jakby odtwarzanie nie działało.)
    - 7a. Odtwarzanie i dogrywanie: `engine::Reader` (osobny wątek) czyta pliki WAV
      bieżących nagrań i podaje je kolejkami `rtrb` (2 s na ścieżkę); przewinięcie to
      uzgadnianie z numerem generacji (wątek audio opróżnia kolejki, czytnik wypełnia od
@@ -211,11 +213,28 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
      obejmuje całość (zapas na przejścia), a w sesji podejście pamięta zakres i nagranie,
      na które je nałożono (`Take.punch`). Nagranie ścieżki to warstwy: `engine::Clip`
      jest listą odcinków plików, a `Clip::overlay` wycina pod wstawką; na granicach
-     przejście równej mocy przez 256 próbek. Uzbrojona ścieżka słyszy w zakresie wejście,
+     przejście równej mocy przez 256 próbek. Nagrywana ścieżka słyszy w zakresie wejście,
      poza nim swoje nagranie (z tymi samymi przejściami), więc odsłuch brzmi jak wynik.
-     Wybór starszego podejścia w menu ścieżki cofa wstawkę.
+     Usunięcie bloku wstawki z osi cofa ją.
      ✅ Testy: składanie warstw, zachowanie mocy w przejściach, odtwarzanie wstawki
      z przejściami i odsłuch wokół zakresu co do próbki; w oknie: zapis wstawki,
      samoczynny stop, pasek zakresu na osi czasu.
-   - 7c. Eksport miksu do pliku.
-   - 7d. NACK: bezstratne uzupełnianie nagrań z sieci.
+   - 7c. Oś czasu z blokami (wstępna edycja). Decyzje: wiersz na ścieżkę, każde
+     nagrywanie dodaje bloki na nagrywanych ścieżkach; przeciąganie przesuwa pojedynczy
+     blok, z Shift całe podejście. W sesji `lanes`: na ścieżkę lista bloków `Region`
+     (podejście, położenie pierwszej ramki pliku, opcjonalny zakres - wstawka), od dołu;
+     nowszy przykrywa starszy (`Clip::overlay`, te same przejścia co we wstawce).
+     Starsze pliki sesji (`clips`, łańcuchy wstawek) zamieniają się w bloki przy
+     otwarciu. Zmiana w trakcie odtwarzania przeładowuje nagrania i gra dalej od tego
+     samego miejsca. Przebiegi fali (`engine::read_peaks`, szczyt co 256 próbek) czytane
+     w tle przy pierwszym rysowaniu.
+     ✅ Testy: bloki obok siebie, przesunięty blok, wstawka na wierzchu, odrzucanie bloków
+     nieznanych podejść, zamiana starego formatu; w oknie: nagrania jako bloki z falą,
+     przesunięcie bloku, głowica odtwarzania.
+     Kopiowanie, wklejanie i powielanie bloków (Ctrl+C/V/D): kopia to nowy `Region`
+     tego samego pliku, na innej ścieżce z polem `source` (ścieżka, z której jest plik);
+     wiele bloków (całe podejście) zachowuje ścieżki i odstępy.
+     ✅ Testy: powielenie zaraz za blokiem, wklejenie na inną ścieżkę z jej plikiem,
+     wklejenie całego podejścia; w oknie: zaznaczenie, kopia na innej ścieżce, powielenie.
+   - 7d. Eksport miksu do pliku.
+   - 7e. NACK: bezstratne uzupełnianie nagrań z sieci.

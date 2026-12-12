@@ -71,7 +71,9 @@ Nagrywa i miksuje do 16 ścieżek z wejść karty i z sieci (od `lanbridge` albo
 pw-jack target/release/recorder ~/Nagrania/proba
 ```
 
-Katalog sesji powstaje sam, razem z plikiem `session.json`. Domyślnie ścieżki 1-2 to
+Katalog sesji powstaje sam, razem z plikiem `session.json`. Przycisk „Wyczyść…” obok nazwy sesji
+zaczyna ją od nowa (po potwierdzeniu): nagrania trafiają do kosza, skąd można je odzyskać,
+a miks, efekty, odsłuchy i zakres wstawki wracają do domyślnych. Przypisanie wejść zostaje. Domyślnie ścieżki 1-2 to
 pierwsze wejścia karty, a ścieżki 3-10 to strumienie stereo z sieci: port 9501 → ścieżki 3-4,
 9502 → 5-6, 9503 → 7-8, 9504 → 9-10. Muzyk wysyła więc na `adres-recordera:9501` itd.,
 np. `lanbridge --send 192.168.1.20:9502 --inputs 2`. Przypisanie zmienisz w `session.json`.
@@ -81,17 +83,30 @@ Okno:
 - **Na górze**: transport - ⏮ (na początek), ▶/■ (odtwarzanie, spacja), Nagrywaj (R),
   zegar utworu; pod spodem suwak osi czasu (przeciągnięcie przewija); stan wejść
   sieciowych i ostrzeżenia. Nagrywaj w stopie zaczyna od bieżącego miejsca i od razu
-  odtwarza to, co już nagrane - tak się dogrywa kolejne ścieżki. Ścieżka z nagraniem
-  gra je, uzbrojona słychać na żywo.
+  odtwarza to, co już nagrane - tak się dogrywa kolejne ścieżki. Jak w magnetofonie:
+  przy odtwarzaniu ścieżki grają swoje nagrania (także uzbrojone), a wejście na żywo
+  słychać w stopie i na nagrywanych ścieżkach podczas nagrywania.
 - **Wstawka** (punch-in): „Od tu” (I) i „Do tu” (O) ustawiają zakres w bieżącym miejscu,
   przycisk z czasami go włącza i wyłącza (zakres widać na osi czasu na czerwono).
   Nagrywaj zaczyna wtedy 2 s przed zakresem i kończy 0,5 s po nim; uzbrojone ścieżki
   słychać na żywo tylko w zakresie, a poza nim ich dotychczasowe nagranie. Nowe nagranie
-  zastępuje stare tylko w zakresie, z płynnym przejściem na granicach. Wybór starszego
-  podejścia w menu ścieżki cofa wstawkę.
+  zastępuje stare tylko w zakresie, z płynnym przejściem na granicach. Usunięcie bloku
+  wstawki z osi czasu cofa wstawkę.
+- **Konsola / Oś czasu** (przełącznik pod wstawką): oś czasu pokazuje wiersz na ścieżkę
+  z nagraniami jako blokami (z przebiegiem fali). Każde nagrywanie dodaje nowe bloki na
+  nagrywanych ścieżkach; nowszy blok przykrywa starszy tam, gdzie się nakładają.
+  - przeciągnięcie bloku przesuwa go po osi (z klawiszem Shift całe podejście, żeby
+    ścieżki nagrane razem się nie rozjechały);
+  - prawy przycisk na bloku: „Usuń z osi” (nagranie zostaje na dysku), „Na wierzch”;
+  - prawy przycisk w pustym miejscu wiersza: wstawia z powrotem dowolne podejście tej
+    ścieżki w jego pierwotnym miejscu;
+  - kliknięcie w tło przenosi tam odtwarzanie; Ctrl+kółko albo suwak powiększa.
+  - kliknięcie zaznacza blok; Ctrl+C kopiuje go (w menu także „Kopiuj całe podejście”),
+    Ctrl+V wkleja w miejscu głowicy na ścieżkę klikniętą ostatnio (można więc powielić
+    fragment na innej ścieżce), Ctrl+D powiela blok zaraz za nim, Delete usuwa go z osi.
+    W menu pustego miejsca jest też „Wklej tutaj”. Kopia nie zajmuje miejsca na dysku -
+    gra ten sam plik.
 - **Konsola**: pasek na ścieżkę:
-  - pod nazwą bieżące nagranie ścieżki („nagranie 3”); kliknięcie pozwala wybrać
-    starsze podejście albo „bez nagrania”;
   - przycisk ● uzbraja ścieżkę do nagrywania;
   - pasek pod nim to poziom nagrywanego sygnału z lampką przesterowania;
   - wzmocnienie wejściowe i odwrócenie fazy (Ø);
