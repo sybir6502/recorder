@@ -42,6 +42,7 @@ const FADE_S: f32 = 0.01;
 
 /// Shape of a parametric band.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Shape {
     /// Bell around the frequency.
     Peak,
@@ -53,6 +54,7 @@ pub enum Shape {
 
 /// One parametric band.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ParamBand {
     /// Off: the band does nothing.
     pub enabled: bool,
@@ -68,6 +70,7 @@ pub struct ParamBand {
 
 /// High- or low-pass filter.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Cut {
     /// Off: the filter does nothing.
     pub enabled: bool,
@@ -77,6 +80,8 @@ pub struct Cut {
 
 /// Everything the user sets on an equaliser.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct EqSettings {
     /// Off: the whole equaliser is bypassed.
     pub enabled: bool,

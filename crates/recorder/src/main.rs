@@ -139,6 +139,11 @@ fn main() -> Result<()> {
             input: *slot,
         });
     }
+    for (track, &strip) in session.mix.iter().enumerate() {
+        control.send(engine::Command::Strip { track, strip });
+    }
+    control.send(engine::Command::Master(session.master));
+
     threads.push(writer.spawn(stop.clone())?);
 
     let mut last: Option<(u32, u64)> = None; // frame time and length of the previous cycle

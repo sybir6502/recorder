@@ -1,12 +1,17 @@
-//! Recorder engine: tracks, transport, monitor mix and recording to WAV files. No JACK and
+//! Recorder engine: tracks, transport, mixer and recording to WAV files. No JACK and
 //! no UI: the host calls [`Engine::process`] from its audio callback, runs the [`Writer`]
 //! thread, and drives both through a [`Control`] (commands in, [`Status`] out).
 //!
 //! Recording is aligned for input latency: a frame captured at engine time `t` on an input
 //! with latency `L` belongs to the timeline at `t - L`, so a take's files start exactly at
 //! the moment recording started.
+//!
+//! The mixer ([`Strip`] per track, [`Master`]) works on the live signal only: takes are
+//! recorded dry, before trim, equaliser and fader. Enable the `serde` feature to store
+//! mixer settings.
 
 mod engine;
+mod mix;
 mod writer;
 
 #[cfg(test)]
@@ -16,13 +21,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
+pub use dsp;
 pub use engine::Engine;
+pub use mix::{FADER_MAX_DB, FADER_MIN_DB, Master, Strip, TRIM_MAX_DB, fader_gain};
 pub use writer::{Writer, take_dir, track_file};
 
 /// Number of tracks.
 pub const TRACKS: usize = 16;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
     /// Track `track` takes its signal from input `input` (`None`: no source).
     Assign {
@@ -43,6 +50,13 @@ pub enum Command {
     /// Starts a new take (ignored while recording or while the last take is finishing).
     Record,
     Stop,
+    /// Mixer settings of a track.
+    Strip {
+        track: usize,
+        strip: Strip,
+    },
+    /// Mixer settings of the master bus.
+    Master(Master),
 }
 
 #[derive(Clone, Debug)]
@@ -83,18 +97,46 @@ pub struct Status {
     /// Takes whose files are all complete.
     pub takes_written: AtomicU32,
     peaks: [AtomicU32; TRACKS],
+    post_peaks: [AtomicU32; TRACKS],
+    master_peaks: [AtomicU32; 2],
+    /// Deepest limiter gain reduction, dB (positive).
+    reduction: AtomicU32,
 }
 
 impl Status {
-    /// Peak level of a track's source since the last call.
+    /// Peak level of a track's source (what is recorded) since the last call.
     pub fn take_peak(&self, track: usize) -> f32 {
-        f32::from_bits(self.peaks[track].swap(0, Relaxed))
+        take(&self.peaks[track])
+    }
+
+    /// Peak level of a track after its fader since the last call.
+    pub fn take_post_peak(&self, track: usize) -> f32 {
+        take(&self.post_peaks[track])
+    }
+
+    /// Peak level of a master output channel (0 left, 1 right) since the last call.
+    pub fn take_master_peak(&self, channel: usize) -> f32 {
+        take(&self.master_peaks[channel])
+    }
+
+    /// Deepest gain reduction of the master limiter since the last call, dB (0 = none).
+    pub fn take_reduction_db(&self) -> f32 {
+        take(&self.reduction)
     }
 
     fn note_peak(&self, track: usize, peak: f32) {
-        // Non-negative floats order like their bit patterns.
-        self.peaks[track].fetch_max(peak.to_bits(), Relaxed);
+        note(&self.peaks[track], peak);
     }
+}
+
+fn take(a: &AtomicU32) -> f32 {
+    f32::from_bits(a.swap(0, Relaxed))
+}
+
+/// Keeps the larger of a stored and a new non-negative value.
+fn note(a: &AtomicU32, value: f32) {
+    // Non-negative floats order like their bit patterns.
+    a.fetch_max(value.to_bits(), Relaxed);
 }
 
 /// The UI's end: sends commands, reads the status.

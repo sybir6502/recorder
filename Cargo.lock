@@ -194,6 +194,7 @@ name = "dsp"
 version = "0.1.0"
 dependencies = [
  "assert_no_alloc",
+ "serde",
 ]
 
 [[package]]
@@ -201,8 +202,10 @@ name = "engine"
 version = "0.1.0"
 dependencies = [
  "assert_no_alloc",
+ "dsp",
  "hound",
  "rtrb",
+ "serde",
 ]
 
 [[package]]

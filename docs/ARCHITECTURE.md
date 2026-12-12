@@ -130,6 +130,9 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
    - 3b. `engine`: pasek kanałowy (wzmocnienie wejściowe, faza, korektor, suwak, panorama,
      mute/solo), szyna główna (korektor, suwak, limiter), wskaźniki po suwaku; miks zapisany
      w sesji.
+     ✅ Nagranie pozostaje suche (przed miksem); limiter zawsze chroni wyjścia (−1 dBFS,
+     wyprzedzenie 1,5 ms = opóźnienie odsłuchu); pary stereo z sieci domyślnie rozłożone
+     w panoramie na lewo i prawo; ustawienia w `session.json` (`mix`, `master`).
    - 3c. `recorder`: GUI - transport, uzbrajanie, konsola, panel korektora, stan sieci.
 4. Miksy odsłuchowe do muzyków, przyciszenia, suwaki „miks”/„ja” w mostku.
 5. Biblioteka efektów (od razu dostępna w looperze).

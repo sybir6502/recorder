@@ -1,9 +1,13 @@
-//! Audio-thread side: commands, monitor mix, meters and feeding the writer.
+//! Audio-thread side: commands, mixer, meters and feeding the writer.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use crate::{Command, Config, GAP_MAX, Msg, Status, TRACKS, gap_marker};
+use crate::mix::{MasterState, StripState};
+use crate::{Command, Config, GAP_MAX, Msg, Status, TRACKS, gap_marker, note};
+
+/// Longest piece of a host block processed at once.
+const CHUNK: usize = 8192;
 
 #[derive(Clone, Copy, Default)]
 struct Track {
@@ -38,6 +42,10 @@ pub struct Engine {
     take_start: u64,
     /// Sanitised copy of one input block.
     block: Vec<f32>,
+    strips: Vec<StripState>,
+    master: MasterState,
+    bus_l: Vec<f32>,
+    bus_r: Vec<f32>,
 }
 
 impl Engine {
@@ -59,8 +67,19 @@ impl Engine {
             recording: false,
             take: 0,
             take_start: 0,
-            block: vec![0.0; 8192],
+            block: vec![0.0; CHUNK],
+            strips: (0..TRACKS)
+                .map(|_| StripState::new(cfg.sample_rate))
+                .collect(),
+            master: MasterState::new(cfg.sample_rate),
+            bus_l: vec![0.0; CHUNK],
+            bus_r: vec![0.0; CHUNK],
         }
+    }
+
+    /// Delay of the outputs behind the inputs, frames (the master limiter's look-ahead).
+    pub fn output_latency(&self) -> usize {
+        self.master.latency()
     }
 
     fn apply(&mut self, c: Command) {
@@ -74,6 +93,14 @@ impl Engine {
             }
             Command::Record => self.start_take(),
             Command::Stop => self.stop_take(),
+            Command::Strip { track, strip } if track < TRACKS => {
+                self.strips[track].set(&strip);
+                let soloing = self.strips.iter().any(|s| s.settings.solo);
+                for s in self.strips.iter_mut() {
+                    s.audible(soloing);
+                }
+            }
+            Command::Master(m) => self.master.set(&m),
             _ => {}
         }
     }
@@ -125,9 +152,10 @@ impl Engine {
         self.status.recording.store(false, Relaxed);
     }
 
-    /// Mixes all tracks with a source into every output (`outs[k][..frames]`), updates the
-    /// meters and records armed tracks. `inputs[i]` is input slot `i`; missing slots are
-    /// silent. Audio-thread safe: no allocation, locks or I/O.
+    /// Mixes all tracks with a source to the master outputs, updates the meters and records
+    /// armed tracks. `inputs[i]` is input slot `i`; missing slots are silent. `outs[0]` and
+    /// `outs[1]` get the left and right master channel (a single output gets both, mixed);
+    /// further outputs are silent. Audio-thread safe: no allocation, locks or I/O.
     pub fn process(&mut self, inputs: &[&[f32]], outs: &mut [&mut [f32]], frames: usize) {
         while let Ok(c) = self.commands.pop() {
             self.apply(c);
@@ -138,10 +166,13 @@ impl Engine {
         // Long host blocks are handled in pieces of the scratch size.
         let mut done = 0;
         while done < frames {
-            let n = (frames - done).min(self.block.len());
+            let n = (frames - done).min(CHUNK);
+            self.bus_l[..n].fill(0.0);
+            self.bus_r[..n].fill(0.0);
             for track in 0..TRACKS {
-                self.track_block(track, inputs, outs, done, n);
+                self.track_block(track, inputs, done, n);
             }
+            self.master_block(outs, done, n);
             done += n;
         }
         self.clock += frames as u64;
@@ -152,14 +183,30 @@ impl Engine {
         }
     }
 
-    fn track_block(
-        &mut self,
-        track: usize,
-        inputs: &[&[f32]],
-        outs: &mut [&mut [f32]],
-        at: usize,
-        n: usize,
-    ) {
+    fn master_block(&mut self, outs: &mut [&mut [f32]], at: usize, n: usize) {
+        let (l, r) = (&mut self.bus_l[..n], &mut self.bus_r[..n]);
+        let gain = self.master.process(l, r);
+        if gain < 1.0 {
+            note(&self.status.reduction, -dsp::gain_to_db(gain));
+        }
+        let peak = |x: &[f32]| x.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+        note(&self.status.master_peaks[0], peak(l));
+        note(&self.status.master_peaks[1], peak(r));
+        match outs {
+            [] => {}
+            [mono] => {
+                for ((y, &a), &b) in mono[at..at + n].iter_mut().zip(l.iter()).zip(r.iter()) {
+                    *y = 0.5 * (a + b);
+                }
+            }
+            [left, right, ..] => {
+                left[at..at + n].copy_from_slice(l);
+                right[at..at + n].copy_from_slice(r);
+            }
+        }
+    }
+
+    fn track_block(&mut self, track: usize, inputs: &[&[f32]], at: usize, n: usize) {
         let t = self.tracks[track];
         let src = t
             .input
@@ -174,18 +221,26 @@ impl Engine {
                     peak = peak.max(d.abs());
                 }
                 self.status.note_peak(track, peak);
-                for o in outs.iter_mut() {
-                    for (y, &s) in o[at..at + n].iter_mut().zip(block.iter()) {
-                        *y += s;
-                    }
-                }
             }
             None if t.rec.is_some() => block.fill(0.0),
             None => return,
         }
-        let Some(mut r) = t.rec else {
-            return;
-        };
+        if let Some(r) = t.rec {
+            self.record(track, r, n);
+        }
+        if src.is_some() {
+            // Recording took the dry signal; now the block becomes the mix.
+            let peak = self.strips[track].mix(
+                &mut self.block[..n],
+                &mut self.bus_l[..n],
+                &mut self.bus_r[..n],
+            );
+            note(&self.status.post_peaks[track], peak);
+        }
+    }
+
+    /// Records `self.block[..n]` for a track being recorded.
+    fn record(&mut self, track: usize, mut r: Rec, n: usize) {
         let skip = r.skip.min(n as u64) as usize;
         r.skip -= skip as u64;
         let mut take = n - skip;

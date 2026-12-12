@@ -103,6 +103,15 @@ fn records_armed_tracks_aligned_for_input_latency() {
             input: 0,
             frames: 100,
         });
+        // The mix must not touch what is recorded.
+        let mut strip = Strip {
+            trim_db: -12.0,
+            invert: true,
+            fader_db: FADER_MIN_DB,
+            ..Strip::default()
+        };
+        strip.eq.graphic[3] = 9.0;
+        rig.send(Command::Strip { track: 0, strip });
         rig.blocks(10);
         let start = rig.clock;
         rig.send(Command::Record);
@@ -218,30 +227,114 @@ fn a_stalled_writer_loses_frames_but_not_alignment() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Runs an engine with constant inputs for `blocks` blocks; returns the last left and right
+/// output samples.
+fn run_const(engine: &mut Engine, values: &[f32], blocks: usize) -> (f32, f32) {
+    let ins: Vec<Vec<f32>> = values.iter().map(|&v| vec![v; BLOCK]).collect();
+    let ins: Vec<&[f32]> = ins.iter().map(|v| &v[..]).collect();
+    let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+    for _ in 0..blocks {
+        assert_no_alloc(|| engine.process(&ins, &mut [&mut l[..], &mut r[..]], BLOCK));
+    }
+    (l[BLOCK - 1], r[BLOCK - 1])
+}
+
+#[track_caller]
+fn near(a: f32, b: f32) {
+    assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+}
+
 #[test]
 fn mixes_sources_and_meters_peaks() {
-    let (mut rig, _writer) = Rig::new(Config::new(FS, 3, temp_dir("mix")));
-    rig.send(Command::Assign {
-        track: 0,
-        input: Some(0),
-    });
-    rig.send(Command::Assign {
-        track: 5,
-        input: Some(2),
-    });
-    rig.send(Command::Assign {
-        track: 6,
-        input: Some(7),
-    }); // no such input: ignored
-    rig.blocks(1);
-    for (k, &y) in rig.out.iter().enumerate() {
-        assert_eq!(y, value(0, k as u64) + value(2, k as u64));
+    let (mut engine, mut control, _writer) = new(Config::new(FS, 3, temp_dir("mix")));
+    for (track, input) in [(0, 0), (5, 2), (6, 7)] {
+        // Input 7 does not exist: ignored.
+        control.send(Command::Assign {
+            track,
+            input: Some(input),
+        });
     }
-    let s = &rig.control.status;
-    assert_eq!(s.take_peak(0), value(0, BLOCK as u64 - 1));
-    assert_eq!(s.take_peak(5), value(2, BLOCK as u64 - 1));
+    let (l, r) = run_const(&mut engine, &[0.1, 0.5, 0.2], 10);
+    // Centred tracks are 3 dB down on each side.
+    let centre = std::f32::consts::FRAC_1_SQRT_2;
+    near(l, 0.3 * centre);
+    near(r, 0.3 * centre);
+    let s = &control.status;
+    assert_eq!(s.take_peak(0), 0.1);
+    assert_eq!(s.take_peak(5), 0.2);
     assert_eq!(s.take_peak(0), 0.0, "peak resets when read");
     assert_eq!(s.take_peak(1), 0.0);
+    assert_eq!(s.take_post_peak(5), 0.2);
+    near(s.take_master_peak(0), 0.3 * centre);
+    assert_eq!(s.take_reduction_db(), 0.0);
+}
+
+#[test]
+fn mixer_pans_fades_mutes_solos_and_limits() {
+    let (mut engine, mut control, _writer) = new(Config::new(FS, 2, temp_dir("mixer")));
+    let mut strips = [Strip::default(); 2];
+    let send = |control: &mut Control, strips: &[Strip; 2]| {
+        for (track, &strip) in strips.iter().enumerate() {
+            assert!(control.send(Command::Strip { track, strip }));
+        }
+    };
+    for k in 0..2 {
+        control.send(Command::Assign {
+            track: k,
+            input: Some(k),
+        });
+    }
+    strips[0].pan = -1.0;
+    strips[1].pan = 1.0;
+    strips[1].fader_db = -6.0;
+    send(&mut control, &strips);
+    let (l, r) = run_const(&mut engine, &[0.1, 0.2], 50);
+    near(l, 0.1);
+    near(r, 0.2 * db_gain(-6.0));
+    // The meter holds the peak since it was read, which includes the fader moving down.
+    control.status.take_post_peak(1);
+    run_const(&mut engine, &[0.1, 0.2], 1);
+    near(control.status.take_post_peak(1), 0.2 * db_gain(-6.0));
+
+    strips[0].mute = true;
+    send(&mut control, &strips);
+    let (l, r) = run_const(&mut engine, &[0.1, 0.2], 50);
+    near(l, 0.0);
+    near(r, 0.2 * db_gain(-6.0));
+
+    strips[0].mute = false;
+    strips[0].solo = true;
+    send(&mut control, &strips);
+    let (l, r) = run_const(&mut engine, &[0.1, 0.2], 50);
+    near(l, 0.1);
+    near(r, 0.0);
+
+    // Trim, polarity and the master fader.
+    strips[0].solo = false;
+    strips[0].trim_db = 6.0;
+    strips[0].invert = true;
+    send(&mut control, &strips);
+    control.send(Command::Master(Master {
+        fader_db: -6.0,
+        ..Master::default()
+    }));
+    let (l, _) = run_const(&mut engine, &[0.1, 0.2], 50);
+    near(l, -0.1);
+
+    // Far too loud: the limiter keeps the outputs at −1 dBFS.
+    strips[1].trim_db = 24.0;
+    strips[1].fader_db = 10.0;
+    send(&mut control, &strips);
+    control.send(Command::Master(Master::default()));
+    control.status.take_reduction_db();
+    let (_, r) = run_const(&mut engine, &[0.1, 0.5], 50);
+    assert!(r.abs() <= db_gain(-1.0) + 1e-6, "{r}");
+    assert!(control.status.take_reduction_db() > 20.0);
+    assert!(control.status.take_master_peak(1) <= db_gain(-1.0) + 1e-6);
+}
+
+fn db_gain(db: f32) -> f32 {
+    dsp::db_to_gain(db)
 }
 
 #[test]
@@ -254,6 +347,8 @@ fn non_finite_input_is_silenced() {
     let input = [f32::NAN, f32::INFINITY, 0.5, -0.25];
     let mut out = [1.0f32; 4];
     engine.process(&[&input], &mut [&mut out], 4);
-    assert_eq!(out, [0.0, 0.0, 0.5, -0.25]);
+    assert!(out.iter().all(|x| x.is_finite()));
     assert_eq!(control.status.take_peak(0), 0.5);
+    let (l, _) = run_const(&mut engine, &[f32::NAN], 10);
+    assert_eq!(l, 0.0);
 }

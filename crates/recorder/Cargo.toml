@@ -9,7 +9,7 @@ anyhow = "1.0.105"
 assert_no_alloc = "1.1.2"
 clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29.0"
-engine = { path = "../engine" }
+engine = { path = "../engine", features = ["serde"] }
 jack = "0.14.0"
 netaudio = { path = "../netaudio" }
 rtrb = "0.4.1"

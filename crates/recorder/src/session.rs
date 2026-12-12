@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use engine::TRACKS;
+use engine::{Master, Strip, TRACKS};
 use serde::{Deserialize, Serialize};
 
 pub const FILE: &str = "session.json";
@@ -48,6 +48,11 @@ pub struct Session {
     pub buffer_ms: f64,
     #[serde(default)]
     pub takes: Vec<Take>,
+    /// Mixer settings of tracks 1-16 (missing: stereo network pairs panned apart).
+    #[serde(default)]
+    pub mix: Vec<Strip>,
+    #[serde(default)]
+    pub master: Master,
 }
 
 fn default_buffer_ms() -> f64 {
@@ -58,7 +63,7 @@ impl Default for Session {
     /// Two local inputs on tracks 1-2, four stereo network inputs on ports 9501-9504 to
     /// tracks 3-10.
     fn default() -> Session {
-        Session {
+        let mut s = Session {
             local: (1..=2)
                 .map(|track| LocalInput {
                     track,
@@ -74,7 +79,11 @@ impl Default for Session {
                 .collect(),
             buffer_ms: default_buffer_ms(),
             takes: Vec::new(),
-        }
+            mix: Vec::new(),
+            master: Master::default(),
+        };
+        s.complete_mix();
+        s
     }
 }
 
@@ -94,7 +103,9 @@ impl Session {
             let text = std::fs::read_to_string(&path).with_context(|| format!("{path:?}"))?;
             let s: Session =
                 serde_json::from_str(&text).with_context(|| format!("błąd w {path:?}"))?;
+            let mut s = s;
             s.validate().with_context(|| format!("błąd w {path:?}"))?;
+            s.complete_mix();
             Ok((s, false))
         } else {
             std::fs::create_dir_all(dir).with_context(|| format!("{dir:?}"))?;
@@ -102,6 +113,23 @@ impl Session {
             s.save(dir)?;
             Ok((s, true))
         }
+    }
+
+    /// Gives every track mixer settings; new stereo network tracks are panned left/right.
+    pub fn complete_mix(&mut self) {
+        let mut pans = [0.0f32; TRACKS];
+        for n in self.network.iter().filter(|n| n.channels == 2) {
+            pans[n.first_track - 1] = -1.0;
+            pans[n.first_track] = 1.0;
+        }
+        while self.mix.len() < TRACKS {
+            let pan = pans[self.mix.len()];
+            self.mix.push(Strip {
+                pan,
+                ..Strip::default()
+            });
+        }
+        self.mix.truncate(TRACKS);
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
@@ -212,6 +240,8 @@ mod tests {
             }
         );
         assert_eq!(t[10..], [None; 6]);
+        // Stereo network pairs are panned apart, local inputs centred.
+        assert_eq!((s.mix[0].pan, s.mix[2].pan, s.mix[3].pan), (0.0, -1.0, 1.0));
     }
 
     #[test]
@@ -238,6 +268,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let (mut s, created) = Session::open(&dir).unwrap();
         assert!(created);
+        s.mix[4].eq.bands[2].gain_db = -4.5;
+        s.master.fader_db = -2.0;
         s.takes.push(Take {
             number: 1,
             seconds: 12.5,
@@ -255,6 +287,18 @@ mod tests {
         .unwrap();
         let (s, _) = Session::open(&dir).unwrap();
         assert_eq!((s.local.len(), s.buffer_ms), (0, 2.0));
+        assert_eq!(s.mix.len(), TRACKS);
+        // A partial mixer entry keeps the defaults for the rest.
+        std::fs::write(
+            dir.join(FILE),
+            r#"{"mix":[{"fader_db":-3.0,"eq":{"graphic":[1,2,3,4,5,6,7,8,9,10]}}]}"#,
+        )
+        .unwrap();
+        let (s, _) = Session::open(&dir).unwrap();
+        assert_eq!(s.mix[0].fader_db, -3.0);
+        assert_eq!(s.mix[0].eq.graphic[9], 10.0);
+        assert_eq!(s.mix[0].eq.bands, engine::dsp::EqSettings::default().bands);
+        assert_eq!(s.mix[1], Strip::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,11 +3,16 @@ name = "engine"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Recorder engine: tracks, transport, monitor mix, recording to WAV"
+description = "Recorder engine: tracks, transport, mixer, recording to WAV"
+
+[features]
+serde = ["dep:serde", "dsp/serde"]
 
 [dependencies]
+dsp = { path = "../dsp" }
 hound = "3.5.1"
 rtrb = "0.4.1"
+serde = { version = "1", features = ["derive"], optional = true }
 
 [dev-dependencies]
 assert_no_alloc = "1.1.2"
