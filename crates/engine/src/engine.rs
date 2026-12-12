@@ -3,8 +3,9 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use crate::mix::{Buses, MONITORS, MasterState, StripState};
+use crate::mix::{Buses, FX_BUSES, FxSet, MONITORS, MasterState, ReturnState, StripState};
 use crate::{Command, Config, GAP_MAX, Msg, Status, TRACKS, gap_marker, note};
+use crate::{ReverbUnit, Swap};
 
 /// Longest piece of a host block processed at once.
 const CHUNK: usize = 8192;
@@ -47,6 +48,12 @@ pub struct Engine {
     buses: Buses,
     /// Limiters of the monitor mixes.
     monitor_limiters: Vec<dsp::Limiter>,
+    /// Effects of the main mix (0) and of the monitor mixes (1).
+    fx: Vec<FxSet>,
+    returns: Vec<ReturnState>,
+    /// New reverbs from the UI, and old ones going back to be dropped there.
+    reverbs: rtrb::Consumer<Swap>,
+    trash: rtrb::Producer<Box<ReverbUnit>>,
 }
 
 impl Engine {
@@ -56,6 +63,8 @@ impl Engine {
         msgs: rtrb::Producer<Msg>,
         rings: Vec<rtrb::Producer<f32>>,
         status: Arc<Status>,
+        reverbs: rtrb::Consumer<Swap>,
+        trash: rtrb::Producer<Box<ReverbUnit>>,
     ) -> Engine {
         Engine {
             commands,
@@ -77,6 +86,12 @@ impl Engine {
             monitor_limiters: (0..MONITORS)
                 .map(|_| dsp::Limiter::new(cfg.sample_rate))
                 .collect(),
+            fx: (0..2).map(|_| FxSet::new(cfg.sample_rate)).collect(),
+            returns: (0..FX_BUSES)
+                .map(|_| ReturnState::new(cfg.sample_rate))
+                .collect(),
+            reverbs,
+            trash,
         }
     }
 
@@ -112,9 +127,22 @@ impl Engine {
                 }
             }
             Command::Master(m) => self.master.set(&m),
-            Command::Sends { monitor, gains } if monitor < MONITORS => {
+            Command::Sends {
+                monitor,
+                gains,
+                returns,
+            } if monitor < MONITORS => {
                 for (s, g) in self.strips.iter_mut().zip(gains) {
                     s.set_send(monitor, g);
+                }
+                for (r, g) in self.returns.iter_mut().zip(returns) {
+                    r.set_send(monitor, g);
+                }
+            }
+            Command::Return { bus, ret } if bus < FX_BUSES => self.returns[bus].set(&ret),
+            Command::Delay(d) => {
+                for set in self.fx.iter_mut() {
+                    set.delay.set(&d);
                 }
             }
             _ => {}
@@ -189,6 +217,7 @@ impl Engine {
         while let Ok(c) = self.commands.pop() {
             self.apply(c);
         }
+        self.take_reverbs();
         for o in outs.iter_mut() {
             o[..frames].fill(0.0);
         }
@@ -200,9 +229,11 @@ impl Engine {
         while done < frames {
             let n = (frames - done).min(CHUNK);
             self.buses.clear(n);
+            let mon = !monitors.is_empty();
             for track in 0..TRACKS {
-                self.track_block(track, inputs, done, n);
+                self.track_block(track, inputs, done, n, mon);
             }
+            self.fx_block(n, mon);
             self.master_block(outs, done, n);
             self.monitor_block(monitors, done, n);
             done += n;
@@ -212,6 +243,39 @@ impl Engine {
             self.status
                 .position
                 .store(self.clock - self.take_start, Relaxed);
+        }
+    }
+
+    /// Swaps in new reverbs and sends finished ones back to the UI thread.
+    fn take_reverbs(&mut self) {
+        while let Ok(Swap { set, unit }) = self.reverbs.pop() {
+            if let Some(old) = self.fx.get_mut(set).and_then(|f| f.swap_reverb(unit)) {
+                self.discard(old);
+            }
+        }
+        for i in 0..self.fx.len() {
+            if let Some(old) = self.fx[i].reverb.finished() {
+                self.discard(old);
+            }
+        }
+    }
+
+    fn discard(&mut self, unit: Box<ReverbUnit>) {
+        if let Err(rtrb::PushError::Full(unit)) = self.trash.push(unit) {
+            // Freeing here would block; a leak of one reverb is the lesser evil.
+            std::mem::forget(unit);
+        }
+    }
+
+    /// Runs the effects and adds their returns to the master and the monitor mixes.
+    fn fx_block(&mut self, n: usize, monitors: bool) {
+        self.fx[0].process(&mut self.buses.fx_main, n);
+        if monitors {
+            self.fx[1].process(&mut self.buses.fx_mon, n);
+        }
+        for (b, ret) in self.returns.iter_mut().enumerate() {
+            let peak = ret.mix(b, &mut self.buses, n, monitors);
+            note(&self.status.return_peaks[b], peak);
         }
     }
 
@@ -254,7 +318,7 @@ impl Engine {
         }
     }
 
-    fn track_block(&mut self, track: usize, inputs: &[&[f32]], at: usize, n: usize) {
+    fn track_block(&mut self, track: usize, inputs: &[&[f32]], at: usize, n: usize, mon: bool) {
         let t = self.tracks[track];
         let src = t
             .input
@@ -278,7 +342,7 @@ impl Engine {
         }
         if src.is_some() {
             // Recording took the dry signal; now the block becomes the mix.
-            let peak = self.strips[track].mix(&mut self.block, &mut self.buses, n);
+            let peak = self.strips[track].mix(&mut self.block, &mut self.buses, n, mon);
             note(&self.status.post_peaks[track], peak);
             self.status
                 .note_gate(track, self.strips[track].gate_closed());

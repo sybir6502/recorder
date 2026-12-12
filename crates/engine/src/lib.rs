@@ -7,7 +7,8 @@
 //! the moment recording started.
 //!
 //! The mixer ([`Strip`] per track, [`Master`]) works on the live signal only: takes are
-//! recorded dry, before trim, noise gate, equaliser and fader. Enable the `serde` feature to store
+//! recorded dry, before trim, noise gate, equaliser and fader. Two effect buses (reverb,
+//! delay) take sends from the tracks; see [`Effects`]. Enable the `serde` feature to store
 //! mixer settings.
 
 mod engine;
@@ -24,8 +25,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 pub use dsp;
 pub use engine::Engine;
 pub use mix::{
-    FADER_MAX_DB, FADER_MIN_DB, MAX_SEND, MONITORS, Master, Strip, TRIM_MAX_DB, fader_gain,
+    DELAY, Effects, FADER_MAX_DB, FADER_MIN_DB, FX_BUSES, MAX_SEND, MONITORS, Master, REVERB,
+    Return, Strip, TRIM_MAX_DB, fader_gain,
 };
+
+use dsp::{ReverbSettings, ReverbUnit};
 pub use writer::{Writer, take_dir, track_file};
 
 /// Number of tracks.
@@ -61,11 +65,26 @@ pub enum Command {
     },
     /// Mixer settings of the master bus.
     Master(Master),
-    /// Linear gains (0 to [`MAX_SEND`]) of every track in monitor mix `monitor`.
+    /// Linear gains (0 to [`MAX_SEND`]) of every track and every effect return in
+    /// monitor mix `monitor`.
     Sends {
         monitor: usize,
         gains: [f32; TRACKS],
+        returns: [f32; FX_BUSES],
     },
+    /// Level of an effect return in the main mix (and before the monitor sends).
+    Return {
+        bus: usize,
+        ret: Return,
+    },
+    /// Delay bus settings. (The reverb is rebuilt instead: [`Control::set_effects`].)
+    Delay(dsp::DelaySettings),
+}
+
+/// A reverb built by the UI for effect set `set` (0 main, 1 monitors).
+struct Swap {
+    set: usize,
+    unit: Box<ReverbUnit>,
 }
 
 #[derive(Clone, Debug)]
@@ -112,6 +131,7 @@ pub struct Status {
     reduction: AtomicU32,
     /// Bit per track: its noise gate is on and closed.
     gates_closed: AtomicU32,
+    return_peaks: [AtomicU32; FX_BUSES],
 }
 
 impl Status {
@@ -133,6 +153,11 @@ impl Status {
     /// Deepest gain reduction of the master limiter since the last call, dB (0 = none).
     pub fn take_reduction_db(&self) -> f32 {
         take(&self.reduction)
+    }
+
+    /// Peak level of an effect return in the main mix since the last call.
+    pub fn take_return_peak(&self, bus: usize) -> f32 {
+        take(&self.return_peaks[bus])
     }
 
     /// Whether a track's noise gate is on and silencing it (as of the last audio block).
@@ -167,12 +192,42 @@ fn note(a: &AtomicU32, value: f32) {
 pub struct Control {
     commands: rtrb::Producer<Command>,
     pub status: Arc<Status>,
+    sample_rate: u32,
+    reverbs: rtrb::Producer<Swap>,
+    trash: rtrb::Consumer<Box<ReverbUnit>>,
+    /// Reverb settings last handed to the engine.
+    reverb: Option<ReverbSettings>,
 }
 
 impl Control {
     /// Queues a command for the next audio block. `false` if the queue is full.
     pub fn send(&mut self, c: Command) -> bool {
         self.commands.push(c).is_ok()
+    }
+
+    /// Applies the effect bus settings: queues the delay and return commands and, when
+    /// the reverb settings changed, builds new reverbs here (it allocates) and hands them
+    /// to the engine. `false` if a queue was full (call again later).
+    pub fn set_effects(&mut self, e: &Effects) -> bool {
+        // Reverbs the engine is done with are freed here, outside the audio thread.
+        while self.trash.pop().is_ok() {}
+        let mut ok = self.send(Command::Delay(e.delay));
+        for (bus, &ret) in e.returns.iter().enumerate() {
+            ok &= self.send(Command::Return { bus, ret });
+        }
+        let reverb = e.reverb.clamped();
+        if self.reverb != Some(reverb) {
+            if self.reverbs.slots() >= 2 {
+                for set in 0..2 {
+                    let unit = ReverbUnit::new(self.sample_rate, &reverb);
+                    let _ = self.reverbs.push(Swap { set, unit });
+                }
+                self.reverb = Some(reverb);
+            } else {
+                ok = false;
+            }
+        }
+        ok
     }
 }
 
@@ -191,14 +246,20 @@ pub fn new(cfg: Config) -> (Engine, Control, Writer) {
     let status = Arc::new(Status::default());
     let (cp, cc) = rtrb::RingBuffer::new(256);
     let (mp, mc) = rtrb::RingBuffer::new(256);
+    let (rp, rc) = rtrb::RingBuffer::new(8);
+    let (tp, tc) = rtrb::RingBuffer::new(32);
     let (producers, consumers): (Vec<_>, Vec<_>) = (0..TRACKS)
         .map(|_| rtrb::RingBuffer::new(cfg.buffer_frames.max(1)))
         .unzip();
     (
-        Engine::new(&cfg, cc, mp, producers, status.clone()),
+        Engine::new(&cfg, cc, mp, producers, status.clone(), rc, tp),
         Control {
             commands: cp,
             status: status.clone(),
+            sample_rate: cfg.sample_rate,
+            reverbs: rp,
+            trash: tc,
+            reverb: Some(ReverbSettings::default().clamped()),
         },
         Writer::new(&cfg, mc, consumers, status),
     )

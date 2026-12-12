@@ -12,7 +12,11 @@ use engine::dsp::eq::{
 };
 use engine::dsp::gate::{MAX_THRESHOLD_DB, MIN_THRESHOLD_DB};
 use engine::dsp::{EqSettings, Shape, gain_to_db};
-use engine::{Command, Control, FADER_MAX_DB, FADER_MIN_DB, Strip, TRACKS, TRIM_MAX_DB};
+use engine::dsp::{delay, reverb};
+use engine::{
+    Command, Control, Effects, FADER_MAX_DB, FADER_MIN_DB, FX_BUSES, REVERB, Strip, TRACKS,
+    TRIM_MAX_DB,
+};
 
 use crate::NetLink;
 use crate::session::{Session, Take};
@@ -48,6 +52,12 @@ const YELLOW: Color32 = Color32::from_rgb(230, 190, 40);
 const GREEN: Color32 = Color32::from_rgb(70, 190, 90);
 const ORANGE: Color32 = Color32::from_rgb(240, 140, 40);
 const BLUE: Color32 = Color32::from_rgb(90, 160, 240);
+const PURPLE: Color32 = Color32::from_rgb(180, 130, 240);
+const TEAL: Color32 = Color32::from_rgb(70, 200, 190);
+/// Effect buses: name, one-letter tag on the strips' send controls, colour.
+const FX: [(&str, &str, Color32); FX_BUSES] = [("Pogłos", "P", PURPLE), ("Echo", "E", TEAL)];
+/// Effect changes reach the engine at most this often (a new reverb is built each time).
+const FX_EVERY: Duration = Duration::from_millis(100);
 const BAND_COLORS: [Color32; 4] = [
     Color32::from_rgb(240, 120, 120),
     Color32::from_rgb(240, 200, 90),
@@ -68,6 +78,7 @@ struct Pending {
 enum Selected {
     Track(usize),
     Master,
+    Effect(usize),
 }
 
 /// A meter level that falls slowly.
@@ -119,6 +130,7 @@ struct Gui<'a> {
     post: [Meter; TRACKS],
     clip: [Option<Instant>; TRACKS],
     master: [Meter; 2],
+    returns: [Meter; FX_BUSES],
     reduction: f32,
     take: Option<Pending>,
     message: String,
@@ -127,6 +139,9 @@ struct Gui<'a> {
     monitor_view: Option<usize>,
     /// Unsaved mixer changes, since.
     dirty: Option<Instant>,
+    /// Effect settings not yet handed to the engine, and when they last were.
+    fx_pending: bool,
+    fx_sent: Instant,
     last_latency: Instant,
     last_frame: Instant,
     quitting: bool,
@@ -186,12 +201,15 @@ pub fn run(
                 post: [Meter::default(); TRACKS],
                 clip: [None; TRACKS],
                 master: [Meter::default(); 2],
+                returns: [Meter::default(); FX_BUSES],
                 reduction: 0.0,
                 take: None,
                 message,
                 selected: Selected::Track(0),
                 monitor_view: None,
                 dirty: None,
+                fx_pending: false,
+                fx_sent: Instant::now(),
                 last_latency: Instant::now() - Duration::from_secs(10),
                 last_frame: Instant::now(),
                 quitting: false,
@@ -236,7 +254,11 @@ impl Gui<'_> {
                 *g *= h.gain(t);
             }
         }
-        self.control.send(Command::Sends { monitor: i, gains });
+        self.control.send(Command::Sends {
+            monitor: i,
+            gains,
+            returns: self.session.monitor_return_gains(i),
+        });
     }
 
     /// Control messages from the nodes, and our track list to them.
@@ -344,8 +366,15 @@ impl Gui<'_> {
         for (c, m) in self.master.iter_mut().enumerate() {
             m.update(status.take_master_peak(c), dt);
         }
+        for (b, m) in self.returns.iter_mut().enumerate() {
+            m.update(status.take_return_peak(b), dt);
+        }
         let red = status.take_reduction_db();
         self.reduction = red.max(self.reduction - METER_FALL * dt);
+        if self.fx_pending && self.fx_sent.elapsed() >= FX_EVERY {
+            self.fx_sent = Instant::now();
+            self.fx_pending = !self.control.set_effects(&self.session.effects);
+        }
         if let Some(t) = self.dirty
             && t.elapsed() >= SAVE_AFTER
         {
@@ -402,6 +431,14 @@ impl Gui<'_> {
         if self.session.master != master {
             self.session.master = master;
             self.control.send(Command::Master(master));
+            self.dirty.get_or_insert_with(Instant::now);
+        }
+    }
+
+    fn set_effects(&mut self, effects: Effects) {
+        if self.session.effects != effects {
+            self.session.effects = effects;
+            self.fx_pending = true;
             self.dirty.get_or_insert_with(Instant::now);
         }
     }
@@ -634,6 +671,7 @@ impl Gui<'_> {
                         self.selected = Selected::Track(k);
                     }
                     pan_control(ui, &mut s.pan);
+                    fx_sends(ui, &mut s.fx_db);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let m = egui::Button::new(RichText::new("M").strong())
@@ -757,7 +795,9 @@ impl Gui<'_> {
                 ),
                 self.session.mix[k].eq,
             ),
-            Selected::Master => ("Korektor - master".to_string(), self.session.master.eq),
+            Selected::Master | Selected::Effect(_) => {
+                ("Korektor - master".to_string(), self.session.master.eq)
+            }
         };
         ui.horizontal(|ui| {
             ui.label(RichText::new(title).strong());
@@ -788,12 +828,178 @@ impl Gui<'_> {
                 s.eq = eq;
                 self.set_strip(k, s);
             }
-            Selected::Master => {
+            Selected::Master | Selected::Effect(_) => {
                 let mut m = self.session.master;
                 m.eq = eq;
                 self.set_master(m);
             }
         }
+    }
+
+    /// The return of effect bus `b`: settings button, mute and level (in a monitor view:
+    /// its level in that musician's mix).
+    fn return_strip(&mut self, ui: &mut egui::Ui, b: usize) {
+        let (name, _, color) = FX[b];
+        let mut fx = self.session.effects;
+        let selected = self.selected == Selected::Effect(b);
+        let height = ui.available_height();
+        let mut send_change: Option<Option<f32>> = None;
+        ui.allocate_ui_with_layout(
+            Vec2::new(STRIP_W, height),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                ui.set_width(STRIP_W);
+                ui.label(RichText::new(name).size(18.0).strong().color(color));
+                ui.label(RichText::new("szyna efektu").small());
+                ui.add_space(30.0);
+                let ret = &mut fx.returns[b];
+                let m = egui::Button::new(RichText::new("M").strong())
+                    .fill(if ret.mute {
+                        ORANGE
+                    } else {
+                        ui.visuals().widgets.inactive.bg_fill
+                    })
+                    .min_size(Vec2::new(32.0, 22.0));
+                if ui.add(m).on_hover_text("Wycisz efekt").clicked() {
+                    ret.mute = !ret.mute;
+                }
+                ui.add_space(26.0);
+                if ui
+                    .add_sized(
+                        [STRIP_W - 8.0, 22.0],
+                        egui::Button::selectable(selected, RichText::new("Ustaw").color(color)),
+                    )
+                    .on_hover_text(format!("Pokaż ustawienia: {name}"))
+                    .clicked()
+                {
+                    self.selected = Selected::Effect(b);
+                }
+                ui.add_space(58.0);
+                let meter = [self.returns[b].db];
+                match self.monitor_view {
+                    None => {
+                        if fader(ui, &mut ret.fader_db, &meter, None) {
+                            ret.fader_db = 0.0;
+                        }
+                    }
+                    Some(m) => {
+                        let mut v = self.session.return_db(m, b);
+                        let before = v;
+                        if fader(ui, &mut v, &meter, Some("")) {
+                            send_change = Some(None);
+                        } else if v != before {
+                            send_change = Some(Some(v));
+                        }
+                    }
+                }
+            },
+        );
+        self.set_effects(fx);
+        if let (Some(m), Some(change)) = (self.monitor_view, send_change) {
+            self.session.set_return_db(m, b, change);
+            self.send_monitor(m);
+            self.dirty.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Settings of effect bus `b`.
+    fn fx_panel(&mut self, ui: &mut egui::Ui, b: usize) {
+        let (name, _, color) = FX[b];
+        let mut fx = self.session.effects;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(name).strong().color(color));
+            ui.add_space(12.0);
+            if ui.button("Domyślne").clicked() {
+                if b == REVERB {
+                    fx.reverb = Default::default();
+                } else {
+                    fx.delay = Default::default();
+                }
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Ścieżki wysyłają na efekt polami P (pogłos) i E (echo) pod panoramą; \
+                 poziom powrotu ustawia suwak efektu obok mastera.",
+            )
+            .weak(),
+        );
+        ui.add_space(8.0);
+        egui::Grid::new("fx")
+            .num_columns(2)
+            .spacing([16.0, 10.0])
+            .show(ui, |ui| {
+                ui.spacing_mut().slider_width = 360.0;
+                if b == REVERB {
+                    let r = &mut fx.reverb;
+                    ui.label("Wielkość sali");
+                    ui.add(
+                        egui::Slider::new(&mut r.room_m, reverb::MIN_ROOM_M..=reverb::MAX_ROOM_M)
+                            .suffix(" m")
+                            .max_decimals(0),
+                    );
+                    ui.end_row();
+                    ui.label("Czas pogłosu");
+                    ui.add(
+                        egui::Slider::new(&mut r.time_s, reverb::MIN_TIME_S..=reverb::MAX_TIME_S)
+                            .logarithmic(true)
+                            .suffix(" s")
+                            .max_decimals(1),
+                    )
+                    .on_hover_text("Czas wybrzmienia do −60 dB");
+                    ui.end_row();
+                    ui.label("Tłumienie wysokich");
+                    let mut pct = r.damping * 100.0;
+                    ui.add(
+                        egui::Slider::new(&mut pct, 0.0..=100.0)
+                            .suffix(" %")
+                            .max_decimals(0),
+                    )
+                    .on_hover_text("Więcej - ciemniejszy, łagodniejszy pogłos");
+                    r.damping = pct / 100.0;
+                    ui.end_row();
+                } else {
+                    let d = &mut fx.delay;
+                    ui.label("Czas");
+                    ui.add(
+                        egui::Slider::new(&mut d.time_ms, delay::MIN_TIME_MS..=delay::MAX_TIME_MS)
+                            .logarithmic(true)
+                            .suffix(" ms")
+                            .max_decimals(0),
+                    )
+                    .on_hover_text("Odstęp między powtórzeniami");
+                    ui.end_row();
+                    ui.label("Powtórzenia");
+                    let mut pct = d.feedback * 100.0;
+                    ui.add(
+                        egui::Slider::new(&mut pct, 0.0..=delay::MAX_FEEDBACK * 100.0)
+                            .suffix(" %")
+                            .max_decimals(0),
+                    )
+                    .on_hover_text("Głośność każdego powtórzenia względem poprzedniego");
+                    d.feedback = pct / 100.0;
+                    ui.end_row();
+                    ui.label("Barwa powtórzeń");
+                    ui.add(
+                        egui::Slider::new(
+                            &mut d.damping_hz,
+                            delay::MIN_DAMPING_HZ..=delay::MAX_DAMPING_HZ,
+                        )
+                        .logarithmic(true)
+                        .suffix(" Hz")
+                        .max_decimals(0),
+                    )
+                    .on_hover_text("Niżej - każde powtórzenie ciemniejsze, jak z taśmy");
+                    ui.end_row();
+                    ui.label("");
+                    ui.checkbox(
+                        &mut d.ping_pong,
+                        "Ping-pong (powtórzenia na przemian L i P)",
+                    );
+                    ui.end_row();
+                }
+            });
+        self.set_effects(fx);
     }
 }
 
@@ -827,11 +1033,22 @@ impl eframe::App for Gui<'_> {
             .min_size(220.0)
             .show(ui, |ui| {
                 ui.add_space(6.0);
-                self.eq_panel(ui);
+                match self.selected {
+                    Selected::Effect(b) => self.fx_panel(ui, b),
+                    _ => self.eq_panel(ui),
+                }
             });
         egui::Panel::right("master")
             .resizable(false)
-            .show(ui, |ui| self.master_strip(ui));
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    for b in 0..FX_BUSES {
+                        self.return_strip(ui, b);
+                        ui.separator();
+                    }
+                    self.master_strip(ui);
+                });
+            });
         egui::CentralPanel::default().show(ui, |ui| self.console(ui));
 
         ctx.request_repaint_after(Duration::from_millis(33));
@@ -880,6 +1097,50 @@ enum Icon {
 }
 
 /// Draws a symbol (the default fonts have no ● or ■).
+/// Sends of a track to the effect buses: one small value per bus, "–" when off.
+fn fx_sends(ui: &mut egui::Ui, fx_db: &mut [f32; FX_BUSES]) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().interact_size.x = 31.0;
+        for (b, db) in fx_db.iter_mut().enumerate() {
+            let (name, tag, color) = FX[b];
+            let on = *db > FADER_MIN_DB;
+            let r = ui
+                .add(
+                    egui::DragValue::new(db)
+                        .range(FADER_MIN_DB..=FADER_MAX_DB)
+                        .speed(0.5)
+                        .custom_formatter(move |v, _| {
+                            if v <= FADER_MIN_DB as f64 {
+                                format!("{tag} –")
+                            } else {
+                                format!("{tag}{v:.0}")
+                            }
+                        })
+                        .custom_parser(|t| {
+                            let t = t.trim().trim_start_matches(['P', 'E', 'p', 'e']).trim();
+                            t.replace('−', "-").parse().ok()
+                        }),
+                )
+                .on_hover_text(format!(
+                    "Wysyłka na: {name} (dB po suwaku). Przeciągnij w górę, by włączyć; \
+                     dwuklik wyłącza."
+                ));
+            if on {
+                ui.painter().rect_stroke(
+                    r.rect,
+                    3.0,
+                    Stroke::new(1.0, color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if r.double_clicked() {
+                *db = FADER_MIN_DB;
+            }
+        }
+    });
+}
+
 /// Noise gate: an on/off button that lights green while the gate passes sound and dims
 /// while it silences the track, and the threshold.
 fn gate_control(ui: &mut egui::Ui, gate: &mut engine::dsp::GateSettings, closed: bool) {

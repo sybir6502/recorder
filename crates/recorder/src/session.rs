@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use engine::{FADER_MIN_DB, Master, Strip, TRACKS, fader_gain};
+use engine::{Effects, FADER_MIN_DB, FX_BUSES, Master, Strip, TRACKS, fader_gain};
 use serde::{Deserialize, Serialize};
 
 pub const FILE: &str = "session.json";
@@ -45,6 +45,10 @@ pub struct MonitorMix {
     /// the musician's own tracks off).
     #[serde(default)]
     pub sends: Vec<Option<f32>>,
+    /// Per effect return (reverb, delay): level in dB relative to its return fader;
+    /// `null` = default (0 dB).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returns: Vec<Option<f32>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -63,6 +67,9 @@ pub struct Session {
     pub mix: Vec<Strip>,
     #[serde(default)]
     pub master: Master,
+    /// Effect buses: reverb, delay and their returns.
+    #[serde(default)]
+    pub effects: Effects,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub monitors: Vec<MonitorMix>,
 }
@@ -93,6 +100,7 @@ impl Default for Session {
             takes: Vec::new(),
             mix: Vec::new(),
             master: Master::default(),
+            effects: Effects::default(),
             monitors: Vec::new(),
         };
         s.complete_mix();
@@ -155,11 +163,8 @@ impl Session {
     /// Send level of `track` in the monitor mix of network input `net`, dB relative to the
     /// track's fader (at or below `FADER_MIN_DB`: off).
     pub fn send_db(&self, net: usize, track: usize) -> f32 {
-        let port = self.network.get(net).map(|n| n.port);
         let set = self
-            .monitors
-            .iter()
-            .find(|m| Some(m.port) == port)
+            .monitor(net)
             .and_then(|m| m.sends.get(track).copied().flatten());
         set.unwrap_or(if self.own_tracks(net).contains(&track) {
             FADER_MIN_DB
@@ -168,8 +173,41 @@ impl Session {
         })
     }
 
+    /// The engineer's corrections to the monitor mix of network input `net`, if any.
+    fn monitor(&self, net: usize) -> Option<&MonitorMix> {
+        let port = self.network.get(net)?.port;
+        self.monitors.iter().find(|m| m.port == port)
+    }
+
+    /// Level of effect return `bus` in the monitor mix of network input `net`, dB relative
+    /// to the return's fader (default 0 dB).
+    pub fn return_db(&self, net: usize, bus: usize) -> f32 {
+        self.monitor(net)
+            .and_then(|m| m.returns.get(bus).copied().flatten())
+            .unwrap_or(0.0)
+    }
+
     /// Sets (`Some`) or resets to the default (`None`) a send of a monitor mix.
     pub fn set_send_db(&mut self, net: usize, track: usize, db: Option<f32>) {
+        self.edit_monitor(net, |m| {
+            if m.sends.len() < TRACKS {
+                m.sends.resize(TRACKS, None);
+            }
+            m.sends[track] = db;
+        });
+    }
+
+    /// Sets (`Some`) or resets (`None`) the level of an effect return in a monitor mix.
+    pub fn set_return_db(&mut self, net: usize, bus: usize, db: Option<f32>) {
+        self.edit_monitor(net, |m| {
+            if m.returns.len() < FX_BUSES {
+                m.returns.resize(FX_BUSES, None);
+            }
+            m.returns[bus] = db;
+        });
+    }
+
+    fn edit_monitor(&mut self, net: usize, edit: impl FnOnce(&mut MonitorMix)) {
         let Some(port) = self.network.get(net).map(|n| n.port) else {
             return;
         };
@@ -179,17 +217,18 @@ impl Session {
                 self.monitors.push(MonitorMix {
                     port,
                     sends: Vec::new(),
+                    returns: Vec::new(),
                 });
                 self.monitors.len() - 1
             }
         };
-        let sends = &mut self.monitors[i].sends;
-        if sends.len() < TRACKS {
-            sends.resize(TRACKS, None);
+        let m = &mut self.monitors[i];
+        edit(m);
+        if m.returns.iter().all(Option::is_none) {
+            m.returns.clear();
         }
-        sends[track] = db;
         // Nothing set any more: drop the entry.
-        if sends.iter().all(Option::is_none) {
+        if m.sends.iter().all(Option::is_none) && m.returns.is_empty() {
             self.monitors.remove(i);
         }
     }
@@ -198,6 +237,11 @@ impl Session {
     /// without the musician's own tracks (they hear themselves locally).
     pub fn monitor_gains(&self, net: usize) -> [f32; TRACKS] {
         std::array::from_fn(|t| fader_gain(self.send_db(net, t)))
+    }
+
+    /// Effect return gains of the monitor mix for network input `net`.
+    pub fn monitor_return_gains(&self, net: usize) -> [f32; FX_BUSES] {
+        std::array::from_fn(|b| fader_gain(self.return_db(net, b)))
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
@@ -337,6 +381,9 @@ mod tests {
         let (mut s, created) = Session::open(&dir).unwrap();
         assert!(created);
         s.mix[4].eq.bands[2].gain_db = -4.5;
+        s.effects.reverb.time_s = 3.2;
+        s.effects.returns[engine::REVERB].fader_db = -4.0;
+        s.mix[2].fx_db[engine::DELAY] = -10.0;
         s.mix[2].gate.enabled = true;
         s.mix[2].gate.threshold_db = -38.0;
         s.master.fader_db = -2.0;
@@ -394,6 +441,13 @@ mod tests {
         assert!((s.monitor_gains(0)[0] - 0.501).abs() < 0.001);
         s.set_send_db(0, 0, None);
         s.set_send_db(0, 4, None);
+        assert!(s.monitors.is_empty());
+        // Effect returns: 0 dB by default, corrected per mix.
+        assert_eq!(s.monitor_return_gains(0), [1.0, 1.0]);
+        s.set_return_db(0, engine::DELAY, Some(FADER_MIN_DB));
+        assert_eq!(s.monitor_return_gains(0), [1.0, 0.0]);
+        assert_eq!(s.monitors[0].sends, vec![None; 0]);
+        s.set_return_db(0, engine::DELAY, None);
         assert!(s.monitors.is_empty());
     }
 }

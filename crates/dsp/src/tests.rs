@@ -272,3 +272,170 @@ fn gate_runs_without_allocating() {
     });
     assert!(sum.is_finite());
 }
+
+/// Runs a stereo processor over an impulse (left, right) and `n` frames of silence.
+fn impulse_response(
+    n: usize,
+    l0: f32,
+    r0: f32,
+    f: impl FnOnce(&mut [f32], &mut [f32]),
+) -> [Vec<f32>; 2] {
+    let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+    l[0] = l0;
+    r[0] = r0;
+    assert_no_alloc(|| f(&mut l, &mut r));
+    [l, r]
+}
+
+fn energy(x: &[f32]) -> f32 {
+    x.iter().map(|v| v * v).sum()
+}
+
+#[test]
+fn delay_echoes_at_the_set_time_and_feeds_back() {
+    let mut d = Delay::new(FS);
+    d.set(&DelaySettings {
+        time_ms: 100.0,
+        feedback: 0.5,
+        damping_hz: 20_000.0,
+        ping_pong: false,
+    });
+    d.reset();
+    let t = 4800;
+    let [l, r] = impulse_response(4 * t, 1.0, 0.5, |l, r| d.process(l, r));
+    // 100 % wet: nothing before the first echo, which is the input itself.
+    assert!(l[..t].iter().all(|&v| v == 0.0));
+    assert_eq!((l[t], r[t]), (1.0, 0.5));
+    assert!(l[t + 1..2 * t - 1].iter().all(|&v| v == 0.0));
+    // Each later echo carries the feedback; the damping spreads it but keeps its sum.
+    let sum = |x: &[f32]| x.iter().sum::<f32>();
+    assert!((sum(&l[2 * t - 2..2 * t + 50]) - 0.5).abs() < 1e-3);
+    assert!((sum(&l[3 * t - 2..3 * t + 100]) - 0.25).abs() < 1e-3);
+    assert!((sum(&r[2 * t - 2..2 * t + 50]) - 0.25).abs() < 1e-3);
+}
+
+#[test]
+fn ping_pong_alternates_sides() {
+    let mut d = Delay::new(FS);
+    d.set(&DelaySettings {
+        time_ms: 50.0,
+        feedback: 0.5,
+        ping_pong: true,
+        ..DelaySettings::default()
+    });
+    d.reset();
+    let t = 2400;
+    let [l, r] = impulse_response(4 * t, 1.0, 1.0, |l, r| d.process(l, r));
+    // Sum of an echo (the damping spreads it over a few samples).
+    let echo = |x: &[f32], k: usize| x[k * t - 2..k * t + 200].iter().sum::<f32>();
+    // Mono input starts on the left, then bounces right, left, …
+    assert!((echo(&l, 1) - 1.0).abs() < 1e-3 && echo(&r, 1) == 0.0);
+    assert!((echo(&r, 2) - 0.5).abs() < 1e-3 && echo(&l, 2) == 0.0);
+    assert!((echo(&l, 3) - 0.25).abs() < 1e-3 && echo(&r, 3) == 0.0);
+}
+
+#[test]
+fn delay_time_changes_glide_and_bad_input_is_dropped() {
+    let mut d = Delay::new(FS);
+    d.set(&DelaySettings {
+        feedback: 0.9,
+        ..DelaySettings::default()
+    });
+    let mut l = sine(300.0, 0.5, 48_000);
+    let mut r = l.clone();
+    l[100] = f32::NAN;
+    assert_no_alloc(|| {
+        for (k, (cl, cr)) in l.chunks_mut(256).zip(r.chunks_mut(256)).enumerate() {
+            let time_ms = if k % 20 < 10 { 30.0 } else { 900.0 };
+            d.set(&DelaySettings {
+                time_ms,
+                feedback: 0.9,
+                ..DelaySettings::default()
+            });
+            d.process(cl, cr);
+        }
+    });
+    assert!(
+        l.iter()
+            .chain(r.iter())
+            .all(|v| v.is_finite() && v.abs() < 10.0)
+    );
+    // Out-of-range settings are clamped.
+    d.set(&DelaySettings {
+        time_ms: 1e9,
+        feedback: 7.0,
+        damping_hz: f32::NAN,
+        ping_pong: false,
+    });
+    let s = d.settings();
+    assert_eq!(
+        (s.time_ms, s.feedback),
+        (delay::MAX_TIME_MS, delay::MAX_FEEDBACK)
+    );
+    assert_eq!(s.damping_hz, DelaySettings::default().damping_hz);
+}
+
+#[test]
+fn reverb_tail_decays_and_swaps_without_allocating() {
+    let settings = ReverbSettings {
+        time_s: 1.0,
+        ..ReverbSettings::default()
+    };
+    let mut rv = Reverb::new(FS, &settings);
+    let n = 2 * FS as usize;
+    let [l, r] = impulse_response(n, 1.0, 1.0, |l, r| rv.process(l, r));
+    let at = |x: &[f32], s: f32| energy(&x[(s * SR) as usize..((s + 0.1) * SR) as usize]);
+    assert!(
+        at(&l, 0.1) > 0.0 && at(&r, 0.1) > 0.0,
+        "a tail on both sides"
+    );
+    // About 1 s to −60 dB: 0.5 s later the tail is roughly 30 dB (1000×) weaker.
+    let drop_db = 10.0 * (at(&l, 0.1) / at(&l, 0.6)).log10();
+    assert!((15.0..50.0).contains(&drop_db), "{drop_db} dB");
+    assert!(l.iter().chain(r.iter()).all(|v| v.is_finite()));
+
+    // A new unit takes over without allocating; the old one comes back after its fade.
+    let unit = ReverbUnit::new(
+        FS,
+        &ReverbSettings {
+            time_s: 3.0,
+            ..settings
+        },
+    );
+    let mut back = None;
+    let mut done = None;
+    let (mut l, mut r) = (sine(200.0, 0.3, FS as usize), vec![0.0; FS as usize]);
+    assert_no_alloc(|| {
+        back = rv.swap(unit);
+        for (cl, cr) in l.chunks_mut(512).zip(r.chunks_mut(512)) {
+            rv.process(cl, cr);
+            if let Some(u) = rv.finished() {
+                done = Some(u);
+            }
+        }
+    });
+    assert!(back.is_none(), "nothing was fading before");
+    assert_eq!(done.map(|u| u.settings().time_s), Some(1.0));
+    assert_eq!(rv.settings().time_s, 3.0);
+    assert!(l.iter().chain(r.iter()).all(|v| v.is_finite()));
+}
+
+#[test]
+#[ignore = "timing; run with --ignored --nocapture"]
+fn effects_cost() {
+    let mut rv = Reverb::new(FS, &ReverbSettings::default());
+    let mut d = Delay::new(FS);
+    let mut l = sine(200.0, 0.3, FS as usize * 10);
+    let mut r = l.clone();
+    let t = std::time::Instant::now();
+    rv.process(&mut l, &mut r);
+    let reverb = t.elapsed().as_secs_f32() / 10.0;
+    let t = std::time::Instant::now();
+    d.process(&mut l, &mut r);
+    let delay = t.elapsed().as_secs_f32() / 10.0;
+    println!(
+        "CPU per second of audio: reverb {:.1}%, delay {:.2}%",
+        reverb * 100.0,
+        delay * 100.0
+    );
+}

@@ -80,8 +80,10 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
   wycisza szum i przesłuchy mikrofonu między frazami; tylko w miksie i odsłuchach, nagranie
   zostaje suche), korektor (10 pasm graficznych - oktawy ISO 31 Hz-16 kHz,
   oraz 4 pasma parametryczne z filtrem górno- i dolnoprzepustowym), wstawki efektów,
-  suwak, panorama, mute/solo, wskaźniki. Wysyłki pre/post na szyny efektów i do odsłuchów.
-- Szyny efektów (pogłos, delay) i miks główny z korektorem i limiterem.
+  suwak, panorama, mute/solo, wskaźniki. Wysyłki po suwaku na szyny efektów i do odsłuchów.
+- Szyny efektów (pogłos, echo) i miks główny z korektorem i limiterem. Powroty efektów
+  (suwak, wyciszenie; solo ich nie wycisza) idą do sumy i do miksów odsłuchowych.
+  Miks główny i odsłuchy mają osobne efekty: solo realizatora zmienia tylko jego pogłos.
 - Efekty (`crates/dsp`, wspólne z looperem): echo/delay (też ping-pong), chorus, flanger,
   phaser, tremolo, overdrive, kompresor, bramka, pogłos.
 
@@ -167,6 +169,22 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
      ustawienia w sesji. Nagranie pozostaje suche.
      ✅ Gotowa bramka z loopera (histereza 6 dB, podtrzymanie 150 ms, wygaszanie 80 ms);
      próg liczony po wzmocnieniu wejściowym; sprawdzona w oknie na szumie.
+   Decyzje: najpierw szyny efektów, potem kompresor (próg i stosunek, reszta dobierana
+   sama), na końcu wstawki; pogłos z `fundsp`.
+   - 5b. Szyny efektów: pogłos (`fundsp`, sieć FDN; ustawienia: wielkość sali, czas,
+     tłumienie) i echo (własne: czas z płynną zmianą, powtórzenia, barwa, ping-pong).
+     Wysyłki z pasków po suwaku i panoramie, powroty do sumy i odsłuchów.
+     `fundsp` ustala parametry pogłosu przy budowie i przy tym alokuje, więc zmiana to
+     nowy pogłos zbudowany w wątku okna (`Control::set_effects`), przekazany kolejką
+     `rtrb`; stary wybrzmiewa 0,3 s i wraca drugą kolejką do zwolnienia poza wątkiem audio.
+     Koszt (pełna optymalizacja): pogłos 1,3 % rdzenia, echo 0,14 %; drugi komplet
+     efektów działa tylko przy miksach odsłuchowych.
+     ✅ Sprawdzone w oknie na szumie (wysyłki P/E w paskach, powroty obok mastera, panel
+     ustawień); testy: czas i sprzężenie echa, ping-pong, zanik pogłosu, wymiana pogłosu
+     bez alokacji, wysyłki i powroty w sumie i odsłuchach, solo.
+   - 5c. Kompresor na każdej ścieżce: próg i stosunek, wskaźnik ściszenia; atak,
+     zwolnienie i wyrównanie głośności dobierane automatycznie.
+   - 5d. Wstawki (`dsp`, od razu dla loopera): chorus, flanger, phaser, tremolo, overdrive.
 6. Integracja z looperem (tempo i transport z recordera, pętle na osobnych ścieżkach).
 7. Magnetofon w pełni: bezstratne uzupełnianie nagrań (NACK), odtwarzanie i dogrywanie,
    punch-in, eksport.

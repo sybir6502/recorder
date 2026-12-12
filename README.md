@@ -88,12 +88,19 @@ Okno:
     zielono, gdy przepuszcza, a ciemnieje, gdy wycisza. Działa w miksie i odsłuchach;
     nagranie zostaje bez zmian;
   - EQ otwiera korektor ścieżki;
-  - panorama, M (wycisz), S (solo);
+  - panorama;
+  - wysyłki na efekty: P (pogłos) i E (echo), w dB po suwaku; „–” to wyłączona,
+    przeciągnięcie w górę ją włącza, dwuklik wyłącza;
+  - M (wycisz), S (solo);
   - suwak ze wskaźnikiem po suwaku.
 
   Dwuklik zeruje suwak i panoramę. Master ma swój korektor, suwak i limiter, który
   nie przepuszcza nic ponad −1 dBFS.
-- **Na dole**: korektor wybranego paska:
+- **Obok mastera**: powroty efektów, Pogłos i Echo - suwak, wyciszenie i „Ustaw”, które
+  pokazuje ustawienia efektu na dole (pogłos: wielkość sali, czas, tłumienie wysokich;
+  echo: czas, powtórzenia, barwa, ping-pong). Efekty słychać też w miksach odsłuchowych;
+  w widoku „Odsłuch: <muzyk>” suwak powrotu ustawia ich poziom u tego muzyka.
+- **Na dole**: korektor wybranego paska (albo ustawienia wybranego efektu):
   - wykres charakterystyki z uchwytami pasm 1-4: przeciąganie zmienia częstotliwość
     i wzmocnienie, kółko myszy szerokość, a dwuklik zeruje pasmo;
   - uchwyty HP i LP filtrów obcinających;

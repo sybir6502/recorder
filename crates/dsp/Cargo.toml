@@ -3,13 +3,14 @@ name = "dsp"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Allocation-free audio DSP: biquad EQ, gain ramps, pan, limiter, noise gate"
+description = "Allocation-free audio DSP: biquad EQ, gain ramps, pan, limiter, noise gate, delay, reverb"
 
 [features]
 # Serialize and Deserialize for the settings structs.
 serde = ["dep:serde"]
 
 [dependencies]
+fundsp = { version = "0.23.0", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"], optional = true }
 
 [dev-dependencies]

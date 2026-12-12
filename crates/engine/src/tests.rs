@@ -438,11 +438,19 @@ fn monitor_mixes_follow_sends_and_mute_but_not_solo() {
     send_strips(&mut control, &strips);
     let mut gains = [0.0; TRACKS];
     gains[0] = 1.0;
-    control.send(Command::Sends { monitor: 0, gains });
+    control.send(Command::Sends {
+        monitor: 0,
+        gains,
+        returns: [0.0; FX_BUSES],
+    });
     gains = [0.0; TRACKS];
     gains[0] = 0.5;
     gains[1] = 1.0;
-    control.send(Command::Sends { monitor: 1, gains });
+    control.send(Command::Sends {
+        monitor: 1,
+        gains,
+        returns: [0.0; FX_BUSES],
+    });
     let (_, m) = run_monitors(&mut engine, &[0.1, 0.2], 50);
     near(m[0][0], 0.1);
     near(m[0][1], 0.0);
@@ -467,10 +475,104 @@ fn monitor_mixes_follow_sends_and_mute_but_not_solo() {
     // A monitor mix never exceeds −1 dBFS either.
     gains = [0.0; TRACKS];
     gains[1] = MAX_SEND;
-    control.send(Command::Sends { monitor: 1, gains });
+    control.send(Command::Sends {
+        monitor: 1,
+        gains,
+        returns: [0.0; FX_BUSES],
+    });
     strips[1].fader_db = FADER_MAX_DB;
     strips[1].trim_db = 24.0;
     send_strips(&mut control, &strips);
     let (_, m) = run_monitors(&mut engine, &[0.1, 0.5], 50);
     assert!(m[1][1] <= db_gain(-1.0) + 1e-6, "{}", m[1][1]);
+}
+
+#[test]
+fn effect_buses_take_sends_and_return_to_the_mixes() {
+    let (mut engine, mut control, _writer) = new(Config::new(FS, 2, temp_dir("fx")));
+    for k in 0..2 {
+        control.send(Command::Assign {
+            track: k,
+            input: Some(k),
+        });
+    }
+    let mut strips = [
+        Strip {
+            pan: -1.0,
+            ..Strip::default()
+        },
+        Strip {
+            pan: 1.0,
+            ..Strip::default()
+        },
+    ];
+    strips[0].fx_db[DELAY] = -6.0;
+    let send_strips = |control: &mut Control, strips: &[Strip; 2]| {
+        for (track, &strip) in strips.iter().enumerate() {
+            assert!(control.send(Command::Strip { track, strip }));
+        }
+    };
+    send_strips(&mut control, &strips);
+    let mut fx = Effects::default();
+    // 10 ms, a single echo: a constant input comes back as the same constant.
+    fx.delay.time_ms = 10.0;
+    fx.delay.feedback = 0.0;
+    assert!(control.set_effects(&fx));
+    let echo = 0.1 * db_gain(-6.0);
+    // The delay time glides from its default (350 ms) to 10 ms first.
+    let (l, _) = run_const(&mut engine, &[0.1, 0.0], 800);
+    near(l, 0.1 + echo);
+    near(control.status.take_return_peak(DELAY), echo);
+
+    // The return fader and mute.
+    fx.returns[DELAY].fader_db = -6.0;
+    control.set_effects(&fx);
+    let (l, _) = run_const(&mut engine, &[0.1, 0.0], 50);
+    near(l, 0.1 + echo * db_gain(-6.0));
+    fx.returns[DELAY] = Return {
+        mute: true,
+        ..Return::default()
+    };
+    control.set_effects(&fx);
+    let (l, _) = run_const(&mut engine, &[0.1, 0.0], 50);
+    near(l, 0.1);
+    fx.returns[DELAY] = Return::default();
+    control.set_effects(&fx);
+
+    // Monitor mix 0 gets only the delay return; solo on track 2 silences track 1 and its
+    // echo in the main mix, but not in the monitor mix.
+    control.send(Command::Sends {
+        monitor: 0,
+        gains: [0.0; TRACKS],
+        returns: [0.0, 1.0],
+    });
+    strips[1].solo = true;
+    send_strips(&mut control, &strips);
+    // The monitors' own delay starts now and glides to 10 ms as well.
+    let (l, m) = run_monitors(&mut engine, &[0.1, 0.0], 800);
+    near(l, 0.0);
+    near(m[0][0], echo);
+    near(m[0][1], 0.0);
+
+    // The reverb: a new one is swapped in on the audio thread without allocating
+    // (run_monitors checks), and it answers a sine on both sides.
+    strips[1].solo = false;
+    strips[0].fx_db = [0.0, FADER_MIN_DB];
+    send_strips(&mut control, &strips);
+    fx.reverb.time_s = 2.5;
+    assert!(control.set_effects(&fx));
+    let ins: Vec<f32> = (0..BLOCK * 200)
+        .map(|i| 0.1 * (i as f32 * 0.13).sin())
+        .collect();
+    let silence = vec![0.0f32; BLOCK];
+    let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+    let mut right = 0.0f32;
+    for chunk in ins.chunks(BLOCK) {
+        assert_no_alloc(|| {
+            engine.process(&[chunk, &silence], &mut [&mut l[..], &mut r[..]], BLOCK)
+        });
+        right = right.max(r.iter().fold(0.0, |a, &b| a.max(b.abs())));
+    }
+    assert!(right > 1e-3, "reverb reaches the right side: {right}");
+    assert!(l.iter().chain(r.iter()).all(|v| v.is_finite()));
 }

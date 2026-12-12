@@ -2,7 +2,7 @@
 //!
 //! Everything that processes samples (`process` methods, `Ramp::tick` and so on) is safe
 //! for a real-time audio thread: no allocation, locks, I/O or panics. Constructors may
-//! allocate. Settings are plain `Copy` structs, so they can be sent through lock-free
+//! allocate (the reverb is rebuilt for new settings: see [`reverb`]). Settings are plain `Copy` structs, so they can be sent through lock-free
 //! queues and applied with `set`; changes are smoothed, so they never click.
 //!
 //! No dependency on JACK or any UI.
@@ -10,16 +10,20 @@
 #![warn(missing_docs)]
 
 pub mod biquad;
+pub mod delay;
 pub mod eq;
 pub mod gate;
 pub mod limiter;
 pub mod ramp;
+pub mod reverb;
 
 pub use biquad::{Biquad, Coefs};
+pub use delay::{Delay, DelaySettings};
 pub use eq::{Cut, Eq, EqSettings, ParamBand, Shape};
 pub use gate::{Gate, GateSettings};
 pub use limiter::Limiter;
 pub use ramp::{Ramp, pan_gains};
+pub use reverb::{Reverb, ReverbSettings, ReverbUnit};
 
 /// Converts decibels to a linear gain factor.
 pub fn db_to_gain(db: f32) -> f32 {

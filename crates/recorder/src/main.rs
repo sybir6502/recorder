@@ -197,10 +197,12 @@ fn main() -> Result<()> {
         control.send(engine::Command::Strip { track, strip });
     }
     control.send(engine::Command::Master(session.master));
+    control.set_effects(&session.effects);
     for m in 0..session.network.len().min(engine::MONITORS) {
         control.send(engine::Command::Sends {
             monitor: m,
             gains: session.monitor_gains(m),
+            returns: session.monitor_return_gains(m),
         });
     }
 
