@@ -1,6 +1,6 @@
 //! Mixer: a channel strip per track, the master bus and the monitor mixes.
 //!
-//! Track: source → trim and polarity → noise gate → equaliser → fader (with mute and solo) → pan →
+//! Track: source → trim and polarity → noise gate → compressor → equaliser → fader (with mute and solo) → pan →
 //! master. Master: equaliser → fader → limiter → outputs. Recording takes the source before
 //! all of this, so the mix stays non-destructive. Every change glides (no clicks).
 //!
@@ -14,8 +14,8 @@
 //! effects, so solo changes only the engineer's reverb, as it does the dry tracks.
 
 use dsp::{
-    Delay, DelaySettings, Eq, EqSettings, Gate, GateSettings, Limiter, Ramp, Reverb,
-    ReverbSettings, ReverbUnit, db_to_gain, pan_gains,
+    Compressor, CompressorSettings, Delay, DelaySettings, Eq, EqSettings, Gate, GateSettings,
+    Limiter, Ramp, Reverb, ReverbSettings, ReverbUnit, db_to_gain, pan_gains,
 };
 
 /// Fader position at or below which the channel is silent.
@@ -48,6 +48,8 @@ pub struct Strip {
     pub invert: bool,
     /// Noise gate after the trim (threshold relative to the trimmed signal).
     pub gate: GateSettings,
+    /// Compressor after the noise gate.
+    pub comp: CompressorSettings,
     /// Channel equaliser.
     pub eq: EqSettings,
     /// Fader in dB; at or below [`FADER_MIN_DB`] the track is silent.
@@ -69,6 +71,7 @@ impl Default for Strip {
             trim_db: 0.0,
             invert: false,
             gate: GateSettings::default(),
+            comp: CompressorSettings::default(),
             eq: EqSettings::default(),
             fader_db: 0.0,
             pan: 0.0,
@@ -164,6 +167,9 @@ pub(crate) struct StripState {
     left: Ramp,
     right: Ramp,
     gate: Gate,
+    comp: Compressor,
+    /// Deepest compressor gain reduction in the last block, dB.
+    pub reduction: f32,
     eq: Eq,
 }
 
@@ -182,6 +188,8 @@ impl StripState {
             left: ramp(l),
             right: ramp(r),
             gate: Gate::new(sample_rate),
+            comp: Compressor::new(sample_rate),
+            reduction: 0.0,
             eq: Eq::new(sample_rate),
         }
     }
@@ -190,6 +198,7 @@ impl StripState {
         self.settings = *s;
         self.pre.set(trim_gain(s));
         self.gate.set(s.gate);
+        self.comp.set(&s.comp);
         self.eq.set(&s.eq);
         let (l, r) = pan_gains(s.pan);
         self.left.set(l);
@@ -234,6 +243,7 @@ impl StripState {
         let mon_on = monitors
             && !silent(&self.mon)
             && (fx_on.contains(&true) || !self.sends.iter().all(silent));
+        self.reduction = 0.0;
         if !main_on && !mon_on {
             return 0.0;
         }
@@ -242,6 +252,7 @@ impl StripState {
         for x in buf.iter_mut() {
             *x = self.gate.process(*x);
         }
+        self.reduction = self.comp.process(buf);
         self.eq.process(buf);
         let (pl, pr) = (&mut bus.pan_l[..n], &mut bus.pan_r[..n]);
         for (l, r) in pl.iter_mut().zip(pr.iter_mut()) {

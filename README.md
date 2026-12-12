@@ -87,6 +87,10 @@ Okno:
     gdy sygnał jest cichszy od progu (szum, przesłuchy między frazami). G świeci na
     zielono, gdy przepuszcza, a ciemnieje, gdy wycisza. Działa w miksie i odsłuchach;
     nagranie zostaje bez zmian;
+  - kompresor: C włącza go, obok próg (dBFS) i stosunek (np. 4:1 - 4 dB ponad progiem
+    dają 1 dB). Ścisza głośne fragmenty i sam podnosi całość, żeby po włączeniu było
+    podobnie głośno. Pomarańczowy pasek pod spodem pokazuje, ile ścisza. Nagranie
+    zostaje bez zmian;
   - EQ otwiera korektor ścieżki;
   - panorama;
   - wysyłki na efekty: P (pogłos) i E (echo), w dB po suwaku; „–” to wyłączona,

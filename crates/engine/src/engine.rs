@@ -346,6 +346,10 @@ impl Engine {
             note(&self.status.post_peaks[track], peak);
             self.status
                 .note_gate(track, self.strips[track].gate_closed());
+            note(
+                &self.status.comp_reductions[track],
+                self.strips[track].reduction,
+            );
         }
     }
 

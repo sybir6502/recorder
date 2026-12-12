@@ -78,7 +78,7 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
 
 - Ścieżka: wzmocnienie wejściowe, faza, bramka szumów z ustawianym progiem (konieczna:
   wycisza szum i przesłuchy mikrofonu między frazami; tylko w miksie i odsłuchach, nagranie
-  zostaje suche), korektor (10 pasm graficznych - oktawy ISO 31 Hz-16 kHz,
+  zostaje suche), kompresor (próg i stosunek), korektor (10 pasm graficznych - oktawy ISO 31 Hz-16 kHz,
   oraz 4 pasma parametryczne z filtrem górno- i dolnoprzepustowym), wstawki efektów,
   suwak, panorama, mute/solo, wskaźniki. Wysyłki po suwaku na szyny efektów i do odsłuchów.
 - Szyny efektów (pogłos, echo) i miks główny z korektorem i limiterem. Powroty efektów
@@ -184,6 +184,10 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
      bez alokacji, wysyłki i powroty w sumie i odsłuchach, solo.
    - 5c. Kompresor na każdej ścieżce: próg i stosunek, wskaźnik ściszenia; atak,
      zwolnienie i wyrównanie głośności dobierane automatycznie.
+     ✅ `dsp::Compressor`: detekcja poziomu w dB co próbkę, miękkie kolano 6 dB, atak
+     10 ms, zwolnienie 150 ms, wyrównanie = połowa ściszenia sygnału 0 dBFS. W pasku po
+     bramce, przed korektorem; przycisk C, próg, stosunek i pasek ściszenia. Nagranie
+     pozostaje suche.
    - 5d. Wstawki (`dsp`, od razu dla loopera): chorus, flanger, phaser, tremolo, overdrive.
 6. Integracja z looperem (tempo i transport z recordera, pętle na osobnych ścieżkach).
 7. Magnetofon w pełni: bezstratne uzupełnianie nagrań (NACK), odtwarzanie i dogrywanie,

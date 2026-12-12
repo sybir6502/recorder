@@ -12,7 +12,7 @@ use engine::dsp::eq::{
 };
 use engine::dsp::gate::{MAX_THRESHOLD_DB, MIN_THRESHOLD_DB};
 use engine::dsp::{EqSettings, Shape, gain_to_db};
-use engine::dsp::{delay, reverb};
+use engine::dsp::{compressor, delay, reverb};
 use engine::{
     Command, Control, Effects, FADER_MAX_DB, FADER_MIN_DB, FX_BUSES, REVERB, Strip, TRACKS,
     TRIM_MAX_DB,
@@ -128,6 +128,8 @@ struct Gui<'a> {
     armed: [bool; TRACKS],
     input: [Meter; TRACKS],
     post: [Meter; TRACKS],
+    /// Compressor gain reduction shown per track, dB (falls slowly).
+    comp: [f32; TRACKS],
     clip: [Option<Instant>; TRACKS],
     master: [Meter; 2],
     returns: [Meter; FX_BUSES],
@@ -201,6 +203,7 @@ pub fn run(
                 post: [Meter::default(); TRACKS],
                 clip: [None; TRACKS],
                 master: [Meter::default(); 2],
+                comp: [0.0; TRACKS],
                 returns: [Meter::default(); FX_BUSES],
                 reduction: 0.0,
                 take: None,
@@ -362,6 +365,8 @@ impl Gui<'_> {
             }
             self.input[k].update(peak, dt);
             self.post[k].update(status.take_post_peak(k), dt);
+            let red = status.take_comp_reduction_db(k);
+            self.comp[k] = red.max(self.comp[k] - METER_FALL * dt);
         }
         for (c, m) in self.master.iter_mut().enumerate() {
             m.update(status.take_master_peak(c), dt);
@@ -655,6 +660,7 @@ impl Gui<'_> {
                     });
                     let closed = self.control.status.gate_closed(k);
                     gate_control(ui, &mut s.gate, closed);
+                    comp_control(ui, &mut s.comp, self.comp[k]);
                     let eq_text = if s.eq.enabled && !s.eq.is_flat() {
                         RichText::new("EQ").color(BLUE).strong()
                     } else {
@@ -1139,6 +1145,58 @@ fn fx_sends(ui: &mut egui::Ui, fx_db: &mut [f32; FX_BUSES]) {
             }
         }
     });
+}
+
+/// Compressor: an on/off button, threshold and ratio, and a bar showing the gain
+/// reduction (up to 20 dB).
+fn comp_control(ui: &mut egui::Ui, comp: &mut engine::dsp::CompressorSettings, reduction: f32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 1.0;
+        ui.spacing_mut().interact_size.x = 22.0;
+        let (fill, text) = if comp.enabled {
+            (ORANGE, Color32::BLACK)
+        } else {
+            (ui.visuals().widgets.inactive.bg_fill, Color32::GRAY)
+        };
+        let button = egui::Button::new(RichText::new("C").strong().color(text))
+            .fill(fill)
+            .min_size(Vec2::new(18.0, 20.0));
+        if ui
+            .add(button)
+            .on_hover_text(
+                "Kompresor: ścisza sygnał powyżej progu, wyrównując głośne i ciche fragmenty. \
+                 Obok próg (dBFS) i stosunek. Pasek pod spodem pokazuje ściszenie. \
+                 Nie wpływa na nagranie.",
+            )
+            .clicked()
+        {
+            comp.enabled = !comp.enabled;
+        }
+        ui.add_enabled_ui(comp.enabled, |ui| {
+            ui.add(
+                egui::DragValue::new(&mut comp.threshold_db)
+                    .range(compressor::MIN_THRESHOLD_DB..=compressor::MAX_THRESHOLD_DB)
+                    .speed(0.2)
+                    .max_decimals(0),
+            )
+            .on_hover_text("Próg kompresora, dBFS");
+            ui.add(
+                egui::DragValue::new(&mut comp.ratio)
+                    .range(compressor::MIN_RATIO..=compressor::MAX_RATIO)
+                    .speed(0.05)
+                    .custom_formatter(|v, _| format!("{v:.0}:1"))
+                    .custom_parser(|t| t.trim().trim_end_matches(":1").parse().ok()),
+            )
+            .on_hover_text("Stosunek: 4:1 - 4 dB ponad progiem dają 1 dB");
+        });
+    });
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(STRIP_W - 8.0, 3.0), Sense::hover());
+    ui.painter().rect_filled(rect, 1.0, Color32::from_gray(35));
+    if comp.enabled && reduction > 0.05 {
+        let w = rect.width() * (reduction / 20.0).min(1.0);
+        let bar = Rect::from_min_max(Pos2::new(rect.max.x - w, rect.min.y), rect.max);
+        ui.painter().rect_filled(bar, 1.0, ORANGE);
+    }
 }
 
 /// Noise gate: an on/off button that lights green while the gate passes sound and dims

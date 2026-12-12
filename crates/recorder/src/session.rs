@@ -384,6 +384,8 @@ mod tests {
         s.effects.reverb.time_s = 3.2;
         s.effects.returns[engine::REVERB].fader_db = -4.0;
         s.mix[2].fx_db[engine::DELAY] = -10.0;
+        s.mix[3].comp.enabled = true;
+        s.mix[3].comp.ratio = 6.0;
         s.mix[2].gate.enabled = true;
         s.mix[2].gate.threshold_db = -38.0;
         s.master.fader_db = -2.0;

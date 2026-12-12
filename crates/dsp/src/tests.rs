@@ -439,3 +439,58 @@ fn effects_cost() {
         delay * 100.0
     );
 }
+
+#[test]
+fn compressor_follows_its_curve_with_automatic_makeup() {
+    let s = CompressorSettings {
+        enabled: true,
+        threshold_db: -20.0,
+        ratio: 4.0,
+    };
+    // Static curve: nothing well below the threshold, 3/4 of the excess above the knee.
+    assert_eq!(s.reduction_db(-30.0), 0.0);
+    assert!((s.reduction_db(-8.0) - 9.0).abs() < 1e-4);
+    assert!(
+        s.reduction_db(-20.0) > 0.0 && s.reduction_db(-20.0) < 1.0,
+        "soft knee"
+    );
+    assert!((s.makeup_db() - 7.5).abs() < 1e-4);
+
+    let mut c = Compressor::new(FS);
+    c.set(&s);
+    // A steady sine at −8 dB peak settles 9 dB down, then +7.5 dB make-up: −9.5 dB.
+    let mut x = sine(1000.0, db_to_gain(-8.0), FS as usize);
+    let mut deepest = 0.0;
+    assert_no_alloc(|| deepest = c.process(&mut x));
+    let tail = &x[x.len() - 4800..];
+    let out_db = db(amplitude(tail, 1000.0));
+    // The detector follows the waveform within each cycle, so the sine is reduced a little
+    // less than a constant level would be.
+    assert!((-10.5..-8.5).contains(&out_db), "{out_db}");
+    assert!((8.0..9.5).contains(&deepest), "{deepest}");
+    // Quiet material only gets the make-up gain once the release is over.
+    let mut q = sine(1000.0, db_to_gain(-40.0), FS as usize);
+    c.process(&mut q);
+    let q_db = db(amplitude(&q[q.len() - 4800..], 1000.0));
+    assert!((q_db - (-40.0 + 7.5)).abs() < 0.2, "{q_db}");
+    assert!(c.reduction_db() < 0.1);
+}
+
+#[test]
+fn disabled_compressor_is_transparent_and_settings_are_clamped() {
+    let mut c = Compressor::new(FS);
+    let mut x = sine(500.0, 0.9, 1000);
+    let orig = x.clone();
+    assert_eq!(c.process(&mut x), 0.0);
+    assert_eq!(x, orig);
+    c.set(&CompressorSettings {
+        enabled: true,
+        threshold_db: f32::NAN,
+        ratio: 100.0,
+    });
+    let s = c.settings();
+    assert_eq!((s.threshold_db, s.ratio), (-20.0, compressor::MAX_RATIO));
+    let mut bad = vec![f32::NAN, f32::INFINITY, 0.5];
+    c.process(&mut bad);
+    assert!(c.reduction_db().is_finite());
+}

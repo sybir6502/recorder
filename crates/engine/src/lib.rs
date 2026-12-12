@@ -7,7 +7,7 @@
 //! the moment recording started.
 //!
 //! The mixer ([`Strip`] per track, [`Master`]) works on the live signal only: takes are
-//! recorded dry, before trim, noise gate, equaliser and fader. Two effect buses (reverb,
+//! recorded dry, before trim, noise gate, compressor, equaliser and fader. Two effect buses (reverb,
 //! delay) take sends from the tracks; see [`Effects`]. Enable the `serde` feature to store
 //! mixer settings.
 
@@ -132,6 +132,7 @@ pub struct Status {
     /// Bit per track: its noise gate is on and closed.
     gates_closed: AtomicU32,
     return_peaks: [AtomicU32; FX_BUSES],
+    comp_reductions: [AtomicU32; TRACKS],
 }
 
 impl Status {
@@ -153,6 +154,11 @@ impl Status {
     /// Deepest gain reduction of the master limiter since the last call, dB (0 = none).
     pub fn take_reduction_db(&self) -> f32 {
         take(&self.reduction)
+    }
+
+    /// Deepest compressor gain reduction of a track since the last call, dB (0 = none).
+    pub fn take_comp_reduction_db(&self, track: usize) -> f32 {
+        take(&self.comp_reductions[track])
     }
 
     /// Peak level of an effect return in the main mix since the last call.

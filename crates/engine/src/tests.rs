@@ -576,3 +576,40 @@ fn effect_buses_take_sends_and_return_to_the_mixes() {
     assert!(right > 1e-3, "reverb reaches the right side: {right}");
     assert!(l.iter().chain(r.iter()).all(|v| v.is_finite()));
 }
+
+#[test]
+fn compressor_works_on_the_mix_and_reports_its_reduction() {
+    let (mut engine, mut control, _writer) = new(Config::new(FS, 1, temp_dir("comp")));
+    control.send(Command::Assign {
+        track: 0,
+        input: Some(0),
+    });
+    let mut strip = Strip {
+        pan: -1.0,
+        comp: dsp::CompressorSettings {
+            enabled: true,
+            threshold_db: -20.0,
+            ratio: 4.0,
+        },
+        ..Strip::default()
+    };
+    control.send(Command::Strip { track: 0, strip });
+    // A constant −8 dBFS: 9 dB of reduction, 7.5 dB of make-up.
+    let x = db_gain(-8.0);
+    let (l, _) = run_const(&mut engine, &[x], 200);
+    near(l, db_gain(-8.0 - 9.0 + 7.5));
+    let red = control.status.take_comp_reduction_db(0);
+    assert!((8.9..9.1).contains(&red), "{red}");
+    // The source (what is recorded) is untouched.
+    control.status.take_peak(0);
+    run_const(&mut engine, &[x], 1);
+    near(control.status.take_peak(0), x);
+    // Off: no reduction, no make-up.
+    strip.comp.enabled = false;
+    control.send(Command::Strip { track: 0, strip });
+    let (l, _) = run_const(&mut engine, &[x], 50);
+    near(l, x);
+    control.status.take_comp_reduction_db(0);
+    run_const(&mut engine, &[x], 1);
+    assert_eq!(control.status.take_comp_reduction_db(0), 0.0);
+}

@@ -10,6 +10,7 @@
 #![warn(missing_docs)]
 
 pub mod biquad;
+pub mod compressor;
 pub mod delay;
 pub mod eq;
 pub mod gate;
@@ -18,6 +19,7 @@ pub mod ramp;
 pub mod reverb;
 
 pub use biquad::{Biquad, Coefs};
+pub use compressor::{Compressor, CompressorSettings};
 pub use delay::{Delay, DelaySettings};
 pub use eq::{Cut, Eq, EqSettings, ParamBand, Shape};
 pub use gate::{Gate, GateSettings};

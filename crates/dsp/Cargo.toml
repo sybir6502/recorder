@@ -3,7 +3,7 @@ name = "dsp"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Allocation-free audio DSP: biquad EQ, gain ramps, pan, limiter, noise gate, delay, reverb"
+description = "Allocation-free audio DSP: biquad EQ, gain ramps, pan, limiter, noise gate, compressor, delay, reverb"
 
 [features]
 # Serialize and Deserialize for the settings structs.
