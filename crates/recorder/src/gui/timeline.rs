@@ -626,8 +626,10 @@ impl Gui<'_> {
             Grip::Move => {
                 let take = self.session.lanes[d.track].get(d.index).map(|r| r.take);
                 if this || d.whole_take && take == Some(r.take) {
+                    // Not before the timeline's start (what shows of it).
+                    let start = self.session.span(r, self.view.sample_rate).0;
                     Region {
-                        offset: (r.offset as i64 + d.frames).max(0) as u64,
+                        offset: r.offset + d.frames.max(-(start as i64)),
                         ..*r
                     }
                 } else {
@@ -779,7 +781,7 @@ impl Gui<'_> {
                 if let Some(t) = self.session.take_of(k, number) {
                     let r = Region {
                         take: number,
-                        offset: t.start,
+                        offset: t.start as i64,
                         trim: t.punch.as_ref().map(|p| {
                             (p.from.saturating_sub(t.start), p.to.saturating_sub(t.start))
                         }),
@@ -826,34 +828,16 @@ impl Gui<'_> {
     }
 
     fn move_blocks(&mut self, d: Drag) {
-        let lanes = &mut self.session.lanes;
-        let Some(take) = lanes
-            .get(d.track)
-            .and_then(|l| l.get(d.index))
-            .map(|r| r.take)
-        else {
+        let Some(take) = self.session.lanes[d.track].get(d.index).map(|r| r.take) else {
             return;
         };
-        let moves = |t: usize, i: usize, r: &Region| {
-            (t == d.track && i == d.index) || (d.whole_take && r.take == take)
+        let blocks = if d.whole_take {
+            self.take_blocks(take)
+        } else {
+            vec![(d.track, d.index)]
         };
-        // Blocks moved together keep their distance, also at the start.
-        let lowest = lanes
-            .iter()
-            .enumerate()
-            .flat_map(|(t, l)| l.iter().enumerate().map(move |(i, r)| (t, i, r)))
-            .filter(|(t, i, r)| moves(*t, *i, r))
-            .map(|(_, _, r)| r.offset)
-            .min()
-            .unwrap_or(0);
-        let shift = d.frames.max(-(lowest as i64));
-        for (t, lane) in lanes.iter_mut().enumerate() {
-            for (i, r) in lane.iter_mut().enumerate() {
-                if moves(t, i, r) {
-                    r.offset = (r.offset as i64 + shift) as u64;
-                }
-            }
-        }
+        let sr = self.view.sample_rate;
+        self.session.move_blocks(&blocks, d.frames, sr);
     }
 }
 

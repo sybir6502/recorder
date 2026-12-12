@@ -1004,3 +1004,37 @@ fn reads_peaks_for_drawing() {
     let p = read_peaks(&dir.join("p.wav"), 256).unwrap();
     assert_eq!(p, [0.1, 0.8, 0.1, 0.1]);
 }
+
+#[test]
+fn plays_a_segment_whose_file_starts_before_the_timeline() {
+    let dir = temp_dir("negative-start");
+    let Parts {
+        mut engine,
+        mut control,
+        reader,
+        ..
+    } = new(Config::new(FS, 0, dir.clone()));
+    let x: Vec<f32> = (0..20_000).map(|k| (k % 997) as f32 * 1e-4).collect();
+    write_wav(&dir.join("x.wav"), &x);
+    // Only the part from frame 6000 of the file is used, moved to the timeline's 4000.
+    let mut clip = Clip::default();
+    clip.overlay(dir.join("x.wav"), -2000, 4000, 9000);
+    let mut clips = vec![None; TRACKS];
+    clips[0] = Some(clip);
+    control.set_clips(&clips);
+    control.send(Command::Strip {
+        track: 0,
+        strip: Strip {
+            pan: -1.0,
+            ..Strip::default()
+        },
+    });
+    with_reader(reader, || {
+        let out = play_left(&mut engine, &mut control, &[], Command::Play, 12_000);
+        for (p, &y) in out.iter().enumerate().take(12_000).skip(2048) {
+            let want = x[p + 2000] * segment_gain(p as u64, 4000, 9000);
+            assert!((y - want).abs() < 1e-6, "at {p}: {y} != {want}");
+        }
+    });
+    assert_eq!(control.status.play_underruns.load(Relaxed), 0);
+}

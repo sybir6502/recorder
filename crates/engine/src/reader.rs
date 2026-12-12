@@ -47,18 +47,15 @@ impl Part {
 
     /// Adds this segment's sound for timeline frames `at..at + out.len()` to `out`.
     fn add(&mut self, at: u64, out: &mut [f32]) {
-        let half = CROSSFADE / 2;
         let s = &self.seg;
         // Where it is heard (with the crossfades) and where the file has sound.
-        let lo = s.from.saturating_sub(half).max(s.start).max(at);
-        let hi =
-            s.to.saturating_add(half)
-                .min(s.start + self.frames)
-                .min(at + out.len() as u64);
+        let lo = (s.from as i64 - HALF).max(s.start).max(at as i64);
+        let hi = self.end().min(at as i64 + out.len() as i64);
         if lo >= hi {
             return;
         }
-        let frame = lo - s.start;
+        let frame = (lo - s.start) as u64;
+        let (lo, hi) = (lo as u64, hi as u64);
         if frame != self.next {
             if self.wav.seek(frame as u32).is_err() {
                 return;
@@ -78,6 +75,18 @@ impl Part {
     }
 }
 
+impl Part {
+    /// Timeline frame after its last sound (the fade out, or the file's end).
+    fn end(&self) -> i64 {
+        let to = i64::try_from(self.seg.to).unwrap_or(i64::MAX);
+        to.saturating_add(HALF)
+            .min(self.seg.start + self.frames as i64)
+    }
+}
+
+/// Half the crossfade, frames.
+const HALF: i64 = (CROSSFADE / 2) as i64;
+
 /// One played track: its segments, read in step with the timeline.
 struct Source {
     parts: Vec<Part>,
@@ -94,11 +103,9 @@ impl Source {
 
     fn read(&mut self, out: &mut [f32]) {
         out.fill(0.0);
-        let half = CROSSFADE / 2;
-        let end = self.pos;
+        let pos = self.pos as i64;
         // Parts already played are closed.
-        self.parts
-            .retain(|p| p.seg.to.saturating_add(half).min(p.seg.start + p.frames) > end);
+        self.parts.retain(|p| p.end() > pos);
         for p in self.parts.iter_mut() {
             p.add(self.pos, out);
         }
