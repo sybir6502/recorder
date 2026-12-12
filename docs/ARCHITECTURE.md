@@ -30,7 +30,7 @@ miksuje i rozsyła każdemu muzykowi jego miks odsłuchowy. Linux (PipeWire prze
 │ odbiornik ◀── miks ───────┼◀──────────────│ mikser: suwaki, korektor, efekty    │
 │   + własny instrument     │               │   → miks główny (realizator)        │
 │   (lokalnie, 0 opóźnienia)│   sterowanie  │   → miksy odsłuchowe (po 1 na węzeł)│
-│ suwaki: „miks” / „ja”     │◀────TCP──────▶│ sesja, transport, tempo, przyciszenia│
+│ suwaki: „miks” / „ja”     │◀────UDP──────▶│ sesja, transport, tempo, przyciszenia│
 └──────────────────────────┘               └────────────────────────────────────┘
 ```
 
