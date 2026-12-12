@@ -6,6 +6,7 @@ license.workspace = true
 description = "Low-latency uncompressed audio over UDP for LAN music sessions"
 
 [dependencies]
+libc = "0.2"
 rtrb = "0.4.1"
 socket2 = "0.6.7"
 

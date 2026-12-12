@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use crate::packet::{
     self, AudioChunk, AudioHeader, Control, Decoded, MAX_DATAGRAM, SampleFormat, UNKNOWN,
 };
+use crate::rt::Realtime;
 use crate::stats::Stats;
 
 /// Nanoseconds of a process-wide monotonic clock (for ping round trips).
@@ -148,11 +149,39 @@ pub fn sender(cfg: SenderConfig, socket: UdpSocket, stats: Arc<Stats>) -> (SendQ
     )
 }
 
+/// Starts `body` in a new thread that first asks for real-time priority (see
+/// [`crate::rt`]); waits for that outcome.
+fn spawn_realtime(
+    name: &str,
+    priority: u8,
+    body: impl FnOnce() + Send + 'static,
+) -> std::io::Result<(JoinHandle<()>, Result<Realtime, String>)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = thread::Builder::new().name(name.into()).spawn(move || {
+        let _ = tx.send(crate::rt::promote_current_thread(priority));
+        body();
+    })?;
+    let outcome = rx
+        .recv()
+        .unwrap_or_else(|_| Err("thread ended early".into()));
+    Ok((handle, outcome))
+}
+
 impl SendWorker {
     pub fn spawn(self, stop: Arc<AtomicBool>) -> std::io::Result<JoinHandle<()>> {
         thread::Builder::new()
             .name("netaudio-send".into())
             .spawn(move || self.run(&stop))
+    }
+
+    /// Like [`SendWorker::spawn`], but the thread asks for real-time priority first (it
+    /// runs either way). Use a priority below the audio thread's.
+    pub fn spawn_realtime(
+        self,
+        stop: Arc<AtomicBool>,
+        priority: u8,
+    ) -> std::io::Result<(JoinHandle<()>, Result<Realtime, String>)> {
+        spawn_realtime("netaudio-send", priority, move || self.run(&stop))
     }
 
     pub fn run(mut self, stop: &AtomicBool) {
@@ -278,6 +307,16 @@ impl RecvWorker {
         thread::Builder::new()
             .name("netaudio-recv".into())
             .spawn(move || self.run(&stop))
+    }
+
+    /// Like [`RecvWorker::spawn`], but the thread asks for real-time priority first (it
+    /// runs either way). Use a priority below the audio thread's.
+    pub fn spawn_realtime(
+        self,
+        stop: Arc<AtomicBool>,
+        priority: u8,
+    ) -> std::io::Result<(JoinHandle<()>, Result<Realtime, String>)> {
+        spawn_realtime("netaudio-recv", priority, move || self.run(&stop))
     }
 
     pub fn run(mut self, stop: &AtomicBool) {

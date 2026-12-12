@@ -114,6 +114,11 @@ fn main() -> Result<()> {
     let tx_stats = Arc::new(Stats::default());
     let stream = netaudio::random_stream_id();
     let mut threads = Vec::new();
+    // Network threads run just below the JACK audio thread (they feed it).
+    // SAFETY: the client pointer is valid while `client` lives.
+    let audio_prio = unsafe { jack::jack_sys::jack_client_real_time_priority(client.raw()) };
+    let net_prio = (audio_prio - 5).clamp(1, 99) as u8;
+    let mut rt_outcomes = Vec::new();
 
     let mut queue = match dest {
         Some(dest) if sending => {
@@ -130,7 +135,9 @@ fn main() -> Result<()> {
                 socket.try_clone()?,
                 tx_stats.clone(),
             );
-            threads.push(worker.spawn(stop.clone())?);
+            let (handle, rt) = worker.spawn_realtime(stop.clone(), net_prio)?;
+            threads.push(handle);
+            rt_outcomes.push(rt);
             Some(queue)
         }
         _ => None,
@@ -138,7 +145,9 @@ fn main() -> Result<()> {
     // The receive thread also answers pings and takes pongs to our own.
     let (mut incoming, rworker) =
         netaudio::receiver_link(socket, sending.then_some(stream), rx_stats.clone());
-    threads.push(rworker.spawn(stop.clone())?);
+    let (handle, rt) = rworker.spawn_realtime(stop.clone(), net_prio)?;
+    threads.push(handle);
+    rt_outcomes.push(rt);
 
     let margin = (args.buffer_ms.max(0.0) * sample_rate as f64 / 1000.0).round() as u32;
     let mut receiver = Receiver::new(
@@ -216,6 +225,23 @@ fn main() -> Result<()> {
             "  odbieram na {} → {} wyjść, zapas na wahania sieci {} ms",
             args.listen, args.outputs, args.buffer_ms
         );
+    }
+    match rt_outcomes.iter().find_map(|r| r.as_ref().err()) {
+        None => {
+            let how = match rt_outcomes.first() {
+                Some(Ok(netaudio::Realtime::RtKit(p))) => format!("{p}, przez rtkit"),
+                Some(Ok(netaudio::Realtime::Direct(p))) => p.to_string(),
+                _ => String::new(),
+            };
+            println!("  wątki sieciowe: priorytet czasu rzeczywistego ({how})");
+        }
+        Some(e) => {
+            println!(
+                "  uwaga: wątki sieciowe bez priorytetu czasu rzeczywistego - możliwe \
+                 pojedyncze trzaski.\n  Naprawa: sudo usermod -aG pipewire $USER, potem \
+                 wyloguj się i zaloguj ponownie. ({e})"
+            );
+        }
     }
     println!("  Ctrl+C kończy.");
 

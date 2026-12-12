@@ -40,6 +40,9 @@ miksuje i rozsyła każdemu muzykowi jego miks odsłuchowy. Linux (PipeWire prze
 - **Sterowanie**: TCP (sesja, lista strumieni, przypisanie do ścieżek, transport, tempo,
   przyciszenia odsłuchu), wykrywanie przez mDNS. Etap 1 obywa się bez niego (adresy z CLI).
 - **Wątki**: gniazda obsługują osobne wątki; callback JACK widzi tylko kolejki `rtrb`.
+  Wątki sieciowe mają priorytet czasu rzeczywistego tuż pod wątkiem audio (`netaudio::rt`):
+  `SCHED_FIFO`, gdy pozwala `RLIMIT_RTPRIO` (np. grupa `pipewire`), w przeciwnym razie
+  przez RealtimeKit (`busctl`) - tak jak PipeWire dla swoich wątków audio.
 
 ## Odsłuch muzyków
 
@@ -96,10 +99,9 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
    ✅ Pakiety (f32/s24, podział na grupy kanałów), odbiornik z interpolacją sinc i
    regulatorem zegara, historia odtwarzania (`heard`), ping/RTT, mostek JACK.
    ✅ Sprawdzone na PipeWire w pętli lokalnej (kwanty 64-1024, zmiana kwantu w trakcie):
-   bufor dobierany sam z bloków obu stron (protokół v2), czysty start.
-   Do zrobienia: priorytet czasu rzeczywistego wątków sieciowych (na pętli lokalnej
-   zdarzają się przestoje kilku ms i pojedyncze braki), pomiary na prawdziwym sprzęcie
-   w LAN, ukrywanie strat.
+   bufor dobierany sam z bloków obu stron (protokół v2), czysty start, wątki sieciowe
+   z priorytetem czasu rzeczywistego (60 s bez braków przy kwancie 128).
+   Do zrobienia: pomiary na prawdziwym sprzęcie w LAN, ukrywanie strat.
 2. Silnik recordera: 16 ścieżek z sieci i wejść lokalnych, nagrywanie z wyrównaniem czasu,
    zapis na dysk, sesje.
 3. Mikser z korektorem, GUI.

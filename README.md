@@ -46,6 +46,10 @@ i xruny. Przez pierwsze 0,25 s po przyjściu strumienia wyjście jest wyciszone 
 bufora).
 Przy stałym `braki` i `resync` (nie rosną) połączenie jest czyste.
 
+Wątki sieciowe mostek uruchamia z priorytetem czasu rzeczywistego (przez rtkit albo
+bezpośrednio); jeśli się nie da, ostrzega przy starcie. Naprawa: `sudo usermod -aG pipewire
+$USER`, potem wyloguj się i zaloguj ponownie.
+
 Wskazówki: kabel zamiast Wi-Fi, mały kwant (np. 48 kHz, 64-128 ramek); częstotliwości na
 obu komputerach muszą być równe (mostek ostrzega). Obie strony muszą mieć tę samą wersję
 protokołu (pakiety innej wersji są odrzucane).

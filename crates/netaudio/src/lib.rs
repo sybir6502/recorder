@@ -2,13 +2,15 @@
 //!
 //! Protocol and design: `docs/PROTOCOL.md`. Everything that runs in an audio callback
 //! ([`SendQueue::push`], [`Receiver::push`], [`Receiver::process`], [`PlayoutHistory`])
-//! is allocation- and lock-free; sockets live in [`SendWorker`] / [`RecvWorker`] threads.
+//! is allocation- and lock-free; sockets live in [`SendWorker`] / [`RecvWorker`] threads,
+//! which can run with real-time priority ([`rt`]).
 
 pub mod history;
 pub mod interp;
 pub mod net;
 pub mod packet;
 pub mod receiver;
+pub mod rt;
 pub mod stats;
 
 pub use history::PlayoutHistory;
@@ -18,6 +20,7 @@ pub use net::{
 };
 pub use packet::{AudioChunk, SampleFormat, UNKNOWN};
 pub use receiver::{Playout, Receiver, ReceiverConfig};
+pub use rt::{Realtime, promote_current_thread};
 pub use stats::{Stats, StatsSnapshot};
 
 #[cfg(test)]
