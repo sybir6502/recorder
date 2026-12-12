@@ -13,14 +13,15 @@
 
 mod engine;
 mod mix;
+mod reader;
 mod writer;
 
 #[cfg(test)]
 mod tests;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 pub use dsp;
 pub use engine::Engine;
@@ -30,6 +31,7 @@ pub use mix::{
 };
 
 use dsp::{ReverbSettings, ReverbUnit};
+pub use reader::Reader;
 pub use writer::{Writer, take_dir, track_file};
 
 /// Number of tracks.
@@ -40,29 +42,25 @@ const _: () = assert!(TRACKS <= 32);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
     /// Track `track` takes its signal from input `input` (`None`: no source).
-    Assign {
-        track: usize,
-        input: Option<usize>,
-    },
+    Assign { track: usize, input: Option<usize> },
     /// Armed tracks with a source are recorded when recording starts.
-    Arm {
-        track: usize,
-        armed: bool,
-    },
+    Arm { track: usize, armed: bool },
     /// Capture latency of an input, frames: what it delivers at time `t` was played at
     /// `t - frames`.
-    Latency {
-        input: usize,
-        frames: u32,
-    },
-    /// Starts a new take (ignored while recording or while the last take is finishing).
+    Latency { input: usize, frames: u32 },
+    /// Records the armed tracks from the current position (ignored while recording or
+    /// while the last take is finishing). When stopped, playback starts first and the
+    /// take begins once it runs.
     Record,
+    /// Plays from the current position: tracks with a clip play it, armed tracks and
+    /// tracks without a clip hear their input.
+    Play,
+    /// Stops playback and recording.
     Stop,
+    /// Moves the position, frames on the timeline (stops a recording first).
+    Locate(u64),
     /// Mixer settings of a track.
-    Strip {
-        track: usize,
-        strip: Strip,
-    },
+    Strip { track: usize, strip: Strip },
     /// Mixer settings of the master bus.
     Master(Master),
     /// Linear gains (0 to [`MAX_SEND`]) of every track and every effect return in
@@ -73,12 +71,43 @@ pub enum Command {
         returns: [f32; FX_BUSES],
     },
     /// Level of an effect return in the main mix (and before the monitor sends).
-    Return {
-        bus: usize,
-        ret: Return,
-    },
+    Return { bus: usize, ret: Return },
     /// Delay bus settings. (The reverb is rebuilt instead: [`Control::set_effects`].)
     Delay(dsp::DelaySettings),
+}
+
+/// A track's recording on the timeline: a mono float WAV file starting at `start` (frames).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clip {
+    pub path: PathBuf,
+    pub start: u64,
+}
+
+/// Playback state shared by the engine, the reader and the UI (see [`Reader`]).
+#[derive(Default)]
+struct PlayShared {
+    /// Clips used from the next play or locate on.
+    clips: Mutex<Vec<Option<Clip>>>,
+    /// Some track has a clip; without one the transport starts at once.
+    has_clips: AtomicBool,
+    /// Generation the reader has seen (and the tracks it plays, `mask`).
+    seek_ack: AtomicU32,
+    mask: AtomicU32,
+    /// Generation whose stale samples the engine has thrown away.
+    drained: AtomicU32,
+}
+
+impl PlayShared {
+    fn clips(&self) -> Vec<Option<Clip>> {
+        self.clips.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+}
+
+/// A request to the reader: play from `pos` (`None`: stop).
+#[derive(Clone, Copy, Debug)]
+struct Seek {
+    generation: u32,
+    pos: Option<u64>,
 }
 
 /// A reverb built by the UI for effect set `set` (0 main, 1 monitors).
@@ -96,6 +125,8 @@ pub struct Config {
     pub dir: PathBuf,
     /// Per-track buffer between the audio thread and the writer, frames.
     pub buffer_frames: usize,
+    /// Number of the first take (continue after the takes already in `dir`).
+    pub first_take: u32,
 }
 
 impl Config {
@@ -106,6 +137,7 @@ impl Config {
             dir,
             // Two seconds: disk writes may stall for a while.
             buffer_frames: 2 * sample_rate as usize,
+            first_take: 1,
         }
     }
 }
@@ -114,6 +146,14 @@ impl Config {
 #[derive(Default)]
 pub struct Status {
     pub recording: AtomicBool,
+    /// The transport moves (playing or recording).
+    pub playing: AtomicBool,
+    /// Transport position, frames on the timeline.
+    pub timeline: AtomicU64,
+    /// Timeline position where the current (or last) take starts.
+    pub take_start: AtomicU64,
+    /// Played frames the reader had not delivered in time (heard as silence).
+    pub play_underruns: AtomicU64,
     /// Number of the current (or last) take, 0 = none yet.
     pub take: AtomicU32,
     /// Frames since the current take started.
@@ -124,6 +164,8 @@ pub struct Status {
     pub write_errors: AtomicU64,
     /// Takes whose files are all complete.
     pub takes_written: AtomicU32,
+    /// Number of the latest take whose files are all complete (they can be played).
+    pub last_take_written: AtomicU32,
     peaks: [AtomicU32; TRACKS],
     post_peaks: [AtomicU32; TRACKS],
     master_peaks: [AtomicU32; 2],
@@ -203,12 +245,26 @@ pub struct Control {
     trash: rtrb::Consumer<Box<ReverbUnit>>,
     /// Reverb settings last handed to the engine.
     reverb: Option<ReverbSettings>,
+    play: Arc<PlayShared>,
 }
 
 impl Control {
     /// Queues a command for the next audio block. `false` if the queue is full.
     pub fn send(&mut self, c: Command) -> bool {
         self.commands.push(c).is_ok()
+    }
+
+    /// Sets the tracks' recordings (index = track; `None`: no recording). They are used
+    /// from the next play or locate on.
+    pub fn set_clips(&mut self, clips: &[Option<Clip>]) {
+        if let Ok(mut c) = self.play.clips.lock() {
+            c.clear();
+            c.extend(clips.iter().take(TRACKS).cloned());
+            c.resize(TRACKS, None);
+            self.play
+                .has_clips
+                .store(c.iter().any(Option::is_some), Relaxed);
+        }
     }
 
     /// Applies the effect bus settings: queues the delay and return commands and, when
@@ -246,29 +302,55 @@ enum Msg {
     End { track: usize, frames: u64 },
 }
 
-/// Creates the engine (for the audio thread), its control (for the UI) and the writer
-/// (for its own thread).
-pub fn new(cfg: Config) -> (Engine, Control, Writer) {
+/// Created parts of the engine: the audio thread's [`Engine`], the UI's [`Control`] and
+/// the disk threads ([`Writer`] records, [`Reader`] plays), each run in its own thread.
+pub struct Parts {
+    pub engine: Engine,
+    pub control: Control,
+    pub writer: Writer,
+    pub reader: Reader,
+}
+
+/// Seconds of playback queued per track.
+const PLAY_QUEUE_S: usize = 2;
+
+/// Creates the engine and its threads' parts.
+pub fn new(cfg: Config) -> Parts {
     let status = Arc::new(Status::default());
     let (cp, cc) = rtrb::RingBuffer::new(256);
     let (mp, mc) = rtrb::RingBuffer::new(256);
     let (rp, rc) = rtrb::RingBuffer::new(8);
     let (tp, tc) = rtrb::RingBuffer::new(32);
+    let (sp, sc) = rtrb::RingBuffer::new(16);
+    let (play_in, play_out): (Vec<_>, Vec<_>) = (0..TRACKS)
+        .map(|_| rtrb::RingBuffer::new(PLAY_QUEUE_S * cfg.sample_rate as usize))
+        .unzip();
+    let play = Arc::new(PlayShared::default());
     let (producers, consumers): (Vec<_>, Vec<_>) = (0..TRACKS)
         .map(|_| rtrb::RingBuffer::new(cfg.buffer_frames.max(1)))
         .unzip();
-    (
-        Engine::new(&cfg, cc, mp, producers, status.clone(), rc, tp),
-        Control {
+    Parts {
+        engine: Engine::new(
+            &cfg,
+            cc,
+            mp,
+            producers,
+            status.clone(),
+            (rc, tp),
+            engine::Playback::new(play.clone(), sp, play_out),
+        ),
+        control: Control {
             commands: cp,
             status: status.clone(),
             sample_rate: cfg.sample_rate,
             reverbs: rp,
             trash: tc,
             reverb: Some(ReverbSettings::default().clamped()),
+            play: play.clone(),
         },
-        Writer::new(&cfg, mc, consumers, status),
-    )
+        writer: Writer::new(&cfg, mc, consumers, status),
+        reader: Reader::new(play, sc, play_in),
+    }
 }
 
 /// Silence of `n` frames in a track's sample queue, in order with the samples (inputs are

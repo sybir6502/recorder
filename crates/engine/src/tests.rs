@@ -28,6 +28,7 @@ fn value(i: usize, t: u64) -> f32 {
 struct Rig {
     engine: Engine,
     control: Control,
+    reader: Option<Reader>,
     clock: u64,
     ins: Vec<Vec<f32>>,
     out: Vec<f32>,
@@ -36,10 +37,16 @@ struct Rig {
 impl Rig {
     fn new(cfg: Config) -> (Rig, Writer) {
         let inputs = cfg.inputs;
-        let (engine, control, writer) = new(cfg);
+        let Parts {
+            engine,
+            control,
+            writer,
+            reader,
+        } = new(cfg);
         let rig = Rig {
             engine,
             control,
+            reader: Some(reader),
             clock: 0,
             ins: vec![vec![0.0; BLOCK]; inputs],
             out: vec![0.0; BLOCK],
@@ -65,6 +72,12 @@ impl Rig {
     fn send(&mut self, c: Command) {
         assert!(self.control.send(c));
     }
+}
+
+/// The engine, its control and writer; the reader is dropped (no playback).
+fn parts(cfg: Config) -> (Engine, Control, Writer) {
+    let p = new(cfg);
+    (p.engine, p.control, p.writer)
 }
 
 fn read(path: &std::path::Path) -> Vec<f32> {
@@ -246,7 +259,7 @@ fn near(a: f32, b: f32) {
 
 #[test]
 fn mixes_sources_and_meters_peaks() {
-    let (mut engine, mut control, _writer) = new(Config::new(FS, 3, temp_dir("mix")));
+    let (mut engine, mut control, _writer) = parts(Config::new(FS, 3, temp_dir("mix")));
     for (track, input) in [(0, 0), (5, 2), (6, 7)] {
         // Input 7 does not exist: ignored.
         control.send(Command::Assign {
@@ -271,7 +284,7 @@ fn mixes_sources_and_meters_peaks() {
 
 #[test]
 fn mixer_pans_fades_mutes_solos_and_limits() {
-    let (mut engine, mut control, _writer) = new(Config::new(FS, 2, temp_dir("mixer")));
+    let (mut engine, mut control, _writer) = parts(Config::new(FS, 2, temp_dir("mixer")));
     let mut strips = [Strip::default(); 2];
     let send = |control: &mut Control, strips: &[Strip; 2]| {
         for (track, &strip) in strips.iter().enumerate() {
@@ -335,7 +348,7 @@ fn mixer_pans_fades_mutes_solos_and_limits() {
 
 #[test]
 fn noise_gate_silences_the_mix_but_not_the_source() {
-    let (mut engine, mut control, _writer) = new(Config::new(FS, 1, temp_dir("gate")));
+    let (mut engine, mut control, _writer) = parts(Config::new(FS, 1, temp_dir("gate")));
     control.send(Command::Assign {
         track: 0,
         input: Some(0),
@@ -381,7 +394,7 @@ fn db_gain(db: f32) -> f32 {
 
 #[test]
 fn non_finite_input_is_silenced() {
-    let (mut engine, mut control, _writer) = new(Config::new(FS, 1, temp_dir("nan")));
+    let (mut engine, mut control, _writer) = parts(Config::new(FS, 1, temp_dir("nan")));
     control.send(Command::Assign {
         track: 0,
         input: Some(0),
@@ -420,7 +433,7 @@ fn run_monitors(engine: &mut Engine, values: &[f32], blocks: usize) -> (f32, [[f
 
 #[test]
 fn monitor_mixes_follow_sends_and_mute_but_not_solo() {
-    let (mut engine, mut control, _writer) = new(Config::new(FS, 2, temp_dir("monitors")));
+    let (mut engine, mut control, _writer) = parts(Config::new(FS, 2, temp_dir("monitors")));
     let mut strips = [Strip::default(); 2];
     strips[0].pan = -1.0;
     strips[1].pan = 1.0;
@@ -489,7 +502,7 @@ fn monitor_mixes_follow_sends_and_mute_but_not_solo() {
 
 #[test]
 fn effect_buses_take_sends_and_return_to_the_mixes() {
-    let (mut engine, mut control, _writer) = new(Config::new(FS, 2, temp_dir("fx")));
+    let (mut engine, mut control, _writer) = parts(Config::new(FS, 2, temp_dir("fx")));
     for k in 0..2 {
         control.send(Command::Assign {
             track: k,
@@ -579,7 +592,7 @@ fn effect_buses_take_sends_and_return_to_the_mixes() {
 
 #[test]
 fn compressor_works_on_the_mix_and_reports_its_reduction() {
-    let (mut engine, mut control, _writer) = new(Config::new(FS, 1, temp_dir("comp")));
+    let (mut engine, mut control, _writer) = parts(Config::new(FS, 1, temp_dir("comp")));
     control.send(Command::Assign {
         track: 0,
         input: Some(0),
@@ -612,4 +625,209 @@ fn compressor_works_on_the_mix_and_reports_its_reduction() {
     control.status.take_comp_reduction_db(0);
     run_const(&mut engine, &[x], 1);
     assert_eq!(control.status.take_comp_reduction_db(0), 0.0);
+}
+
+/// Writes a mono float WAV file.
+fn write_wav(path: &std::path::Path, samples: &[f32]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: FS,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    for &s in samples {
+        w.write_sample(s).unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+/// Runs the reader in a thread for the duration of `f`.
+fn with_reader(reader: Reader, f: impl FnOnce()) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let h = reader.spawn(stop.clone()).unwrap();
+    f();
+    stop.store(true, Relaxed);
+    h.join().unwrap();
+}
+
+#[test]
+fn plays_clips_on_the_timeline_and_locates() {
+    let dir = temp_dir("play");
+    let Parts {
+        mut engine,
+        mut control,
+        reader,
+        ..
+    } = new(Config::new(FS, 0, dir.clone()));
+    // A recognisable, quiet signal (the limiter leaves it alone) starting at frame 1000.
+    let clip: Vec<f32> = (0..20_000).map(|k| (k % 997) as f32 * 1e-4).collect();
+    let path = dir.join("clip.wav");
+    write_wav(&path, &clip);
+    let start = 1000u64;
+    let mut clips = vec![None; TRACKS];
+    clips[0] = Some(Clip {
+        path: path.clone(),
+        start,
+    });
+    control.set_clips(&clips);
+    control.send(Command::Strip {
+        track: 0,
+        strip: Strip {
+            pan: -1.0,
+            ..Strip::default()
+        },
+    });
+    let lat = engine.output_latency() as u64;
+    let expected = |p: u64| {
+        p.checked_sub(start)
+            .and_then(|i| clip.get(i as usize).copied())
+            .unwrap_or(0.0)
+    };
+    let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+    let status = control.status.clone();
+    // Plays from `from` and checks `blocks` blocks of the left output.
+    let mut play = |engine: &mut Engine, control: &mut Control, from: u64, blocks: usize| {
+        control.send(Command::Locate(from));
+        control.send(Command::Play);
+        let mut checked = 0;
+        for _ in 0..20_000 {
+            let before = status.timeline.load(Relaxed);
+            assert_no_alloc(|| engine.process(&[], &mut [&mut l[..], &mut r[..]], BLOCK));
+            if status.timeline.load(Relaxed) != before + BLOCK as u64 {
+                // Still cueing: the reader fills the queue meanwhile.
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                continue;
+            }
+            for (k, &y) in l.iter().enumerate() {
+                // The master limiter delays the output by `lat`.
+                let p = before + k as u64;
+                if p >= from + lat {
+                    assert!((y - expected(p - lat)).abs() < 1e-6, "at {p}: {y}");
+                }
+            }
+            checked += 1;
+            if checked == blocks {
+                return;
+            }
+        }
+        panic!("playback did not start");
+    };
+    with_reader(reader, || {
+        play(&mut engine, &mut control, 0, 400);
+        assert!(status.playing.load(Relaxed));
+        // Locating while playing continues from the new place, also past the clip's end.
+        play(&mut engine, &mut control, 15_000, 200);
+        play(&mut engine, &mut control, 30_000, 20);
+        control.send(Command::Stop);
+        let (mut a, mut b) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+        assert_no_alloc(|| engine.process(&[], &mut [&mut a[..], &mut b[..]], BLOCK));
+        assert!(!status.playing.load(Relaxed));
+    });
+    assert_eq!(status.play_underruns.load(Relaxed), 0);
+}
+
+#[test]
+fn overdub_records_new_tracks_from_where_playback_starts() {
+    let dir = temp_dir("overdub");
+    let (mut rig, writer) = Rig::new(Config::new(FS, 2, dir.clone()));
+    let reader = rig.reader.take().unwrap();
+    for k in 0..2 {
+        rig.send(Command::Assign {
+            track: k,
+            input: Some(k),
+        });
+    }
+    let status = rig.control.status.clone();
+    with_writer(writer, || {
+        with_reader(reader, || {
+            // Take 1: track 1 alone (nothing to play, so it starts at once).
+            rig.send(Command::Arm {
+                track: 0,
+                armed: true,
+            });
+            rig.send(Command::Record);
+            rig.blocks(100);
+            rig.send(Command::Stop);
+            rig.blocks(5);
+            while status.takes_written.load(Relaxed) < 1 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            // Take 2: track 1 plays its recording, track 2 is recorded from frame 3200.
+            let mut clips = vec![None; TRACKS];
+            clips[0] = Some(Clip {
+                path: track_file(&take_dir(&dir, 1), 0),
+                start: 0,
+            });
+            rig.control.set_clips(&clips);
+            rig.send(Command::Arm {
+                track: 0,
+                armed: false,
+            });
+            rig.send(Command::Arm {
+                track: 1,
+                armed: true,
+            });
+            rig.send(Command::Locate(3200));
+            rig.send(Command::Record);
+            let mut started = None;
+            for _ in 0..20_000 {
+                let clock = rig.clock;
+                rig.blocks(1);
+                if status.recording.load(Relaxed) {
+                    started = Some(clock);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            let started = started.expect("recording did not start");
+            assert_eq!(status.take_start.load(Relaxed), 3200);
+            assert!(status.playing.load(Relaxed));
+            rig.blocks(50);
+            rig.send(Command::Stop);
+            rig.blocks(5);
+            while status.takes_written.load(Relaxed) < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            // The new file starts exactly when playback reached frame 3200.
+            let take2 = read(&track_file(&take_dir(&dir, 2), 1));
+            assert_eq!(take2.len(), 50 * BLOCK + BLOCK);
+            for (k, &v) in take2.iter().enumerate() {
+                assert_eq!(v, value(1, started + k as u64));
+            }
+            assert!(!take_dir(&dir, 2).join("track-01.wav").exists());
+        });
+    });
+    assert_eq!(status.play_underruns.load(Relaxed), 0);
+}
+
+#[test]
+fn numbering_continues_after_earlier_takes() {
+    let dir = temp_dir("numbering");
+    let (mut rig, writer) = Rig::new(Config {
+        first_take: 7,
+        ..Config::new(FS, 1, dir.clone())
+    });
+    assert_eq!(rig.control.status.take.load(Relaxed), 6);
+    rig.send(Command::Assign {
+        track: 0,
+        input: Some(0),
+    });
+    rig.send(Command::Arm {
+        track: 0,
+        armed: true,
+    });
+    with_writer(writer, || {
+        rig.send(Command::Record);
+        rig.blocks(10);
+        rig.send(Command::Stop);
+        rig.blocks(2);
+        while rig.control.status.takes_written.load(Relaxed) == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    });
+    assert_eq!(rig.control.status.last_take_written.load(Relaxed), 7);
+    assert_eq!(read(&track_file(&take_dir(&dir, 7), 0)).len(), 10 * BLOCK);
+    assert!(!take_dir(&dir, 1).exists());
 }

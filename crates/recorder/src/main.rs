@@ -182,11 +182,16 @@ fn main() -> Result<()> {
         })
         .collect();
 
-    let (mut engine, mut control, writer) = engine::new(engine::Config::new(
-        sample_rate,
-        slots.len(),
-        args.session.clone(),
-    ));
+    let engine::Parts {
+        mut engine,
+        mut control,
+        writer,
+        reader,
+    } = engine::new(engine::Config {
+        // Continue the session's numbering: never overwrite an earlier take.
+        first_take: session.takes.iter().map(|t| t.number).max().unwrap_or(0) + 1,
+        ..engine::Config::new(sample_rate, slots.len(), args.session.clone())
+    });
     for (track, slot) in session.track_slots().iter().enumerate() {
         control.send(engine::Command::Assign {
             track,
@@ -207,6 +212,9 @@ fn main() -> Result<()> {
     }
 
     threads.push(writer.spawn(stop.clone())?);
+    threads.push(reader.spawn(stop.clone())?);
+    let playable = session.takes.iter().map(|t| t.number).max().unwrap_or(0);
+    control.set_clips(&session.engine_clips(&args.session, playable));
 
     let mut last: Option<(u32, u64)> = None; // frame time and length of the previous cycle
     let mut clock = 0u64; // JACK frame time extended to 64 bits: the monitor mixes' clock
@@ -307,12 +315,19 @@ fn main() -> Result<()> {
         );
     }
 
+    // A local musician plays along with what comes out of the speakers, so their input
+    // is aligned by the whole round trip: our output (limiter look-ahead and playback
+    // latency) and the capture latency.
     let latency = |i: usize| {
-        in_names
-            .get(i)
-            .and_then(|n| active.as_client().port_by_name(n))
-            .and_then(|p| p.get_latency_range(jack::LatencyType::Capture).ok())
-            .map_or(0, |(_, max)| max)
+        let client = active.as_client();
+        let range = |name: Option<&String>, kind| {
+            name.and_then(|n| client.port_by_name(n))
+                .and_then(|p| p.get_latency_range(kind).ok())
+                .map_or(0, |(_, max)| max)
+        };
+        range(in_names.get(i), jack::LatencyType::Capture)
+            + range(out_names.first(), jack::LatencyType::Playback)
+            + out_latency as u32
     };
     let view = gui::View {
         sample_rate,

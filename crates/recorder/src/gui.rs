@@ -135,6 +135,14 @@ struct Gui<'a> {
     returns: [Meter; FX_BUSES],
     reduction: f32,
     take: Option<Pending>,
+    /// Takes up to this number were complete when the window opened.
+    playable_base: u32,
+    /// Latest complete take the engine's clips were built with.
+    written_seen: u32,
+    /// The tracks' recordings changed: hand them to the engine again.
+    clips_dirty: bool,
+    /// Position being dragged on the timeline bar, seconds.
+    seek: Option<f64>,
     message: String,
     selected: Selected,
     /// The console shows the sends to this musician's monitor mix (`None`: main mix).
@@ -172,6 +180,7 @@ pub fn run(
         ..Default::default()
     };
     let before = session.clone();
+    let playable_base = session.takes.iter().map(|t| t.number).max().unwrap_or(0);
     let message = if view.created {
         format!(
             "Nowa sesja: przypisanie wejść w {}",
@@ -207,6 +216,10 @@ pub fn run(
                 returns: [Meter::default(); FX_BUSES],
                 reduction: 0.0,
                 take: None,
+                playable_base,
+                written_seen: 0,
+                clips_dirty: false,
+                seek: None,
                 message,
                 selected: Selected::Track(0),
                 monitor_view: None,
@@ -334,11 +347,17 @@ impl Gui<'_> {
                 // The take ended: remember it in the session.
                 let seconds = status.position.load(Relaxed) as f64 / self.view.sample_rate as f64;
                 let number = t.number;
+                let tracks = t.tracks.clone();
+                for &track in &tracks {
+                    self.session.clips[track - 1] = Some(number);
+                }
                 self.session.takes.push(Take {
                     number,
                     seconds,
-                    tracks: t.tracks.clone(),
+                    tracks,
+                    start: status.take_start.load(Relaxed),
                 });
+                self.clips_dirty = true;
                 self.take = None;
                 self.message = match self.session.save(self.dir) {
                     Ok(()) => {
@@ -349,12 +368,23 @@ impl Gui<'_> {
                 };
             }
             // The engine did not start it (the last take was still finishing).
-            Some(t) if !t.started && t.asked.elapsed() > Duration::from_millis(500) => {
+            // (Starting waits for playback to cue, which takes a fraction of a second.)
+            Some(t) if !t.started && t.asked.elapsed() > Duration::from_secs(5) => {
                 self.take = None;
                 self.message = "Nagrywanie nie ruszyło - spróbuj jeszcze raz".into();
             }
             _ => {}
         }
+        // New recordings play once the writer has finished their files.
+        let written = self.control.status.last_take_written.load(Relaxed);
+        if written != self.written_seen || self.clips_dirty {
+            self.written_seen = written;
+            self.clips_dirty = false;
+            let playable = self.playable_base.max(written);
+            self.control
+                .set_clips(&self.session.engine_clips(self.dir, playable));
+        }
+        let status = &self.control.status;
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().min(0.5);
         self.last_frame = now;
@@ -390,14 +420,27 @@ impl Gui<'_> {
         }
     }
 
+    fn playing(&self) -> bool {
+        self.control.status.playing.load(Relaxed)
+    }
+
+    fn toggle_play(&mut self) {
+        if self.playing() || self.recording() || self.take.is_some() {
+            self.control.send(Command::Stop);
+        } else {
+            self.control.send(Command::Play);
+        }
+    }
+
     fn toggle_record(&mut self) {
         if self.recording() || self.take.is_some() {
             self.control.send(Command::Stop);
-        } else if self.armed.iter().any(|&a| a) {
+        } else if (0..TRACKS).any(|k| self.armed[k] && self.view.labels[k].is_some()) {
             self.control.send(Command::Record);
             let number = self.control.status.take.load(Relaxed) + 1;
+            // The engine records armed tracks that have a source.
             let tracks = (0..TRACKS)
-                .filter(|&k| self.armed[k])
+                .filter(|&k| self.armed[k] && self.view.labels[k].is_some())
                 .map(|k| k + 1)
                 .collect();
             self.take = Some(Pending {
@@ -408,7 +451,8 @@ impl Gui<'_> {
             });
             self.message.clear();
         } else {
-            self.message = "Najpierw uzbrój ścieżkę (przycisk ● nad paskiem)".into();
+            self.message =
+                "Najpierw uzbrój ścieżkę, która ma źródło (przycisk ● nad paskiem)".into();
         }
     }
 
@@ -440,6 +484,31 @@ impl Gui<'_> {
         }
     }
 
+    /// The position on the song: drag or click to move there.
+    fn timeline_bar(&mut self, ui: &mut egui::Ui) {
+        let sr = self.view.sample_rate as f64;
+        let now = self.control.status.timeline.load(Relaxed) as f64 / sr;
+        let length = self.session.length(self.view.sample_rate) as f64 / sr;
+        let end = (length * 1.1).max(now).max(60.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = (ui.available_width() - 160.0).max(200.0);
+            let mut v = self.seek.unwrap_or(now);
+            let r = ui.add(egui::Slider::new(&mut v, 0.0..=end).show_value(false));
+            ui.label(
+                RichText::new(format!("utwór {}", clock_text(length)))
+                    .monospace()
+                    .weak(),
+            );
+            if r.dragged() {
+                self.seek = Some(v);
+            }
+            if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                self.seek = None;
+                self.control.send(Command::Locate((v * sr) as u64));
+            }
+        });
+    }
+
     fn set_effects(&mut self, effects: Effects) {
         if self.session.effects != effects {
             self.session.effects = effects;
@@ -451,7 +520,26 @@ impl Gui<'_> {
     fn transport(&mut self, ui: &mut egui::Ui) {
         let recording = self.recording();
         let status = self.control.status.clone();
+        let playing = self.playing();
         ui.horizontal(|ui| {
+            let small = |icon: Icon, hover: &str, ui: &mut egui::Ui| {
+                let r = ui
+                    .add(egui::Button::new("").min_size(Vec2::new(44.0, 40.0)))
+                    .on_hover_text(hover);
+                paint_icon(ui, icon, r.rect.center(), 8.0, Color32::WHITE);
+                r.clicked()
+            };
+            if small(Icon::ToStart, "Na początek", ui) {
+                self.control.send(Command::Locate(0));
+            }
+            let (icon, hover) = if playing || recording {
+                (Icon::Square, "Stop (spacja)")
+            } else {
+                (Icon::Play, "Odtwarzaj (spacja)")
+            };
+            if small(icon, hover, ui) {
+                self.toggle_play();
+            }
             let (text, fill, icon) = if recording {
                 ("Stop", RED, Icon::Square)
             } else if self.take.is_some() {
@@ -463,24 +551,28 @@ impl Gui<'_> {
                 egui::Button::new(RichText::new(format!("    {text}")).size(20.0).strong())
                     .fill(fill)
                     .min_size(Vec2::new(150.0, 40.0));
-            let r = ui.add(button).on_hover_text("Spacja: nagrywanie / stop");
+            let r = ui.add(button).on_hover_text(
+                "R: nagrywa uzbrojone ścieżki od bieżącego miejsca, przy odtwarzaniu reszty",
+            );
             let at = Pos2::new(r.rect.left() + 24.0, r.rect.center().y);
             paint_icon(ui, icon, at, 8.0, Color32::WHITE);
             if r.clicked() {
                 self.toggle_record();
             }
             ui.add_space(12.0);
-            let secs = if recording {
-                status.position.load(Relaxed) as f64 / self.view.sample_rate as f64
+            let secs = status.timeline.load(Relaxed) as f64 / self.view.sample_rate as f64;
+            let color = if recording {
+                RED
+            } else if playing {
+                Color32::WHITE
             } else {
-                0.0
+                Color32::GRAY
             };
-            let time = format!("{:02}:{:04.1}", (secs / 60.0) as u32, secs % 60.0);
             ui.label(
-                RichText::new(time)
+                RichText::new(clock_text(secs))
                     .size(28.0)
                     .monospace()
-                    .color(if recording { RED } else { Color32::GRAY }),
+                    .color(color),
             );
             ui.add_space(12.0);
             ui.vertical(|ui| {
@@ -528,6 +620,7 @@ impl Gui<'_> {
                 }
             });
         });
+        self.timeline_bar(ui);
         ui.horizontal_wrapped(|ui| {
             for n in &self.nodes {
                 net_status(ui, n, self.view.sample_rate);
@@ -623,6 +716,7 @@ impl Gui<'_> {
                             .as_deref()
                             .unwrap_or("Ścieżka bez źródła (session.json)"),
                     );
+                    self.clip_menu(ui, k);
                     let armed = self.armed[k];
                     let arm = egui::Button::new("")
                         .fill(if armed {
@@ -735,6 +829,50 @@ impl Gui<'_> {
         if let (Some(m), Some(change)) = (self.monitor_view, send_change) {
             self.session.set_send_db(m, k, change);
             self.send_monitor(m);
+            self.dirty.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Which recording a track plays: the current one, older takes, or none.
+    fn clip_menu(&mut self, ui: &mut egui::Ui, k: usize) {
+        let current = self.session.clip(k).map(|t| t.number);
+        let takes: Vec<(u32, f64, u64)> = self
+            .session
+            .track_takes(k)
+            .map(|t| (t.number, t.seconds, t.start))
+            .collect();
+        let (text, color) = match current {
+            Some(n) => (format!("nagranie {n}"), GREEN),
+            None => ("nagranie –".to_string(), Color32::GRAY),
+        };
+        let sr = self.view.sample_rate as f64;
+        let mut choice = None;
+        ui.add_enabled_ui(!takes.is_empty(), |ui| {
+            ui.menu_button(RichText::new(text).small().color(color), |ui| {
+                ui.label(RichText::new("Co gra ta ścieżka:").weak());
+                for &(n, secs, start) in takes.iter().rev() {
+                    let line = format!(
+                        "podejście {n}  ·  od {}  ·  {}",
+                        clock_text(start as f64 / sr),
+                        clock_text(secs)
+                    );
+                    if ui.selectable_label(current == Some(n), line).clicked() {
+                        choice = Some(Some(n));
+                    }
+                }
+                if ui
+                    .selectable_label(current.is_none(), "bez nagrania")
+                    .clicked()
+                {
+                    choice = Some(None);
+                }
+            })
+            .response
+            .on_hover_text("Nagranie, które gra ta ścieżka; starsze podejścia zostają na dysku");
+        });
+        if let Some(c) = choice {
+            self.session.clips[k] = c;
+            self.clips_dirty = true;
             self.dirty.get_or_insert_with(Instant::now);
         }
     }
@@ -1014,8 +1152,13 @@ impl eframe::App for Gui<'_> {
         let ctx = ui.ctx().clone();
         self.poll();
 
-        if !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Space)) {
-            self.toggle_record();
+        if !ctx.egui_wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(Key::Space)) {
+                self.toggle_play();
+            }
+            if ctx.input(|i| i.key_pressed(Key::R)) {
+                self.toggle_record();
+            }
         }
         // Closing while recording stops the take first and closes once it is saved.
         if ctx.input(|i| i.viewport().close_requested()) && self.take.is_some() {
@@ -1100,6 +1243,14 @@ enum Icon {
     None,
     Circle,
     Square,
+    Play,
+    ToStart,
+}
+
+/// Time as minutes, seconds and tenths.
+fn clock_text(secs: f64) -> String {
+    let secs = secs.max(0.0);
+    format!("{:02}:{:04.1}", (secs / 60.0) as u32, secs % 60.0)
 }
 
 /// Draws a symbol (the default fonts have no ● or ■).
@@ -1247,6 +1398,31 @@ fn paint_icon(ui: &egui::Ui, icon: Icon, at: Pos2, radius: f32, color: Color32) 
                 1.0,
                 color,
             );
+        }
+        Icon::Play => {
+            let r = radius;
+            let points = vec![
+                at + Vec2::new(-0.7 * r, -r),
+                at + Vec2::new(r, 0.0),
+                at + Vec2::new(-0.7 * r, r),
+            ];
+            ui.painter()
+                .add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+        }
+        Icon::ToStart => {
+            let r = radius;
+            ui.painter().rect_filled(
+                Rect::from_min_max(at + Vec2::new(-r, -r), at + Vec2::new(-0.6 * r, r)),
+                0.0,
+                color,
+            );
+            let points = vec![
+                at + Vec2::new(r, -r),
+                at + Vec2::new(r, r),
+                at + Vec2::new(-0.5 * r, 0.0),
+            ];
+            ui.painter()
+                .add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
         }
     }
 }
