@@ -74,6 +74,10 @@ pw-jack target/release/recorder ~/Nagrania/proba
 
 Opcje: `--name`, `--no-connect`.
 
+Ikona okna (konsoleta z przyciskiem nagrywania, `crates/recorder/assets/`): pod X11 pokazuje
+się sama, a pod Waylandem pulpit bierze ją z pliku `recorder.desktop` - instaluje go raz
+`crates/recorder/assets/install-icon.sh` (do `~/.local/share`).
+
 ### Sesja
 
 Katalog sesji powstaje sam, razem z plikiem `session.json`; miks, efekty, odsłuchy,

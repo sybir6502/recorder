@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3a4152"/>
+      <stop offset="1" stop-color="#1b1f29"/>
+    </linearGradient>
+    <linearGradient id="panel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#262b37"/>
+      <stop offset="1" stop-color="#14171e"/>
+    </linearGradient>
+    <linearGradient id="cap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f4f6fa"/>
+      <stop offset="0.45" stop-color="#c9ced8"/>
+      <stop offset="0.5" stop-color="#2a2f3a"/>
+      <stop offset="0.55" stop-color="#c9ced8"/>
+      <stop offset="1" stop-color="#9097a5"/>
+    </linearGradient>
+    <linearGradient id="meter" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0" stop-color="#2fd17a"/>
+      <stop offset="0.65" stop-color="#e8d23a"/>
+      <stop offset="1" stop-color="#ff5a3c"/>
+    </linearGradient>
+    <radialGradient id="rec" cx="0.4" cy="0.35" r="0.7">
+      <stop offset="0" stop-color="#ff8a7a"/>
+      <stop offset="0.45" stop-color="#f0302a"/>
+      <stop offset="1" stop-color="#a50f14"/>
+    </radialGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0.55" stop-color="#ff3b30" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#ff3b30" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- console body -->
+  <rect x="12" y="12" width="232" height="232" rx="48" fill="url(#body)"/>
+  <rect x="12.5" y="12.5" width="231" height="231" rx="47.5" fill="none" stroke="#5a6378" stroke-opacity="0.6"/>
+  <rect x="34" y="70" width="188" height="152" rx="18" fill="url(#panel)"/>
+
+  <!-- fader slots -->
+  <g fill="#07080b">
+    <rect x="55" y="86" width="8" height="120" rx="4"/>
+    <rect x="95" y="86" width="8" height="120" rx="4"/>
+    <rect x="135" y="86" width="8" height="120" rx="4"/>
+  </g>
+  <!-- level meters -->
+  <g>
+    <rect x="70" y="150" width="6" height="56" rx="2" fill="url(#meter)"/>
+    <rect x="110" y="118" width="6" height="88" rx="2" fill="url(#meter)"/>
+    <rect x="150" y="166" width="6" height="40" rx="2" fill="url(#meter)"/>
+  </g>
+  <!-- fader caps -->
+  <g fill="url(#cap)" stroke="#0b0d12" stroke-width="1.5">
+    <rect x="43" y="150" width="32" height="20" rx="4"/>
+    <rect x="83" y="106" width="32" height="20" rx="4"/>
+    <rect x="123" y="168" width="32" height="20" rx="4"/>
+  </g>
+
+  <!-- master strip -->
+  <rect x="180" y="86" width="26" height="120" rx="6" fill="#0c0e13"/>
+  <g fill="#2fd17a">
+    <rect x="186" y="182" width="14" height="8" rx="2"/>
+    <rect x="186" y="170" width="14" height="8" rx="2"/>
+    <rect x="186" y="158" width="14" height="8" rx="2"/>
+    <rect x="186" y="146" width="14" height="8" rx="2" fill="#e8d23a"/>
+    <rect x="186" y="134" width="14" height="8" rx="2" fill="#e8d23a" opacity="0.35"/>
+    <rect x="186" y="122" width="14" height="8" rx="2" fill="#ff5a3c" opacity="0.25"/>
+    <rect x="186" y="110" width="14" height="8" rx="2" fill="#ff5a3c" opacity="0.25"/>
+  </g>
+
+  <!-- record button -->
+  <circle cx="190" cy="58" r="46" fill="url(#glow)"/>
+  <circle cx="190" cy="58" r="32" fill="#0b0d12"/>
+  <circle cx="190" cy="58" r="27" fill="url(#rec)"/>
+  <ellipse cx="182" cy="47" rx="11" ry="6" fill="#ffffff" opacity="0.35"/>
+</svg>
