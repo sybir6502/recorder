@@ -1,0 +1,107 @@
+# Architektura
+
+Wielościeżkowy magnetofon i mikser dla zespołu grającego w sieci LAN. Muzycy (looper,
+dowolne programy przez mostek JACK) wysyłają dźwięk do recordera; realizator nagrywa,
+miksuje i rozsyła każdemu muzykowi jego miks odsłuchowy. Linux (PipeWire przez API JACK), Rust.
+
+## Założenia
+
+- **Recorder to osobna maszyna i główny zegar.** Taktuje próbki (jego karta dźwiękowa),
+  tempo i transport. Węzły dopasowują się do niego.
+- **Magnetofon wielościeżkowy.** 16 ścieżek: nagrywanie, odtwarzanie, dogrywanie na
+  kolejnych ścieżkach przy odsłuchu nagranych, punch-in/out, eksport ścieżek (WAV) do DAW.
+- **Nagrywamy „na sucho”.** Na dysk trafia sygnał przed wzmocnieniem, korektorem i efektami;
+  cały miks jest niedestrukcyjny i może się zmieniać po nagraniu.
+- **Nagranie w czasie muzyka.** Muzyk gra do tego, co słyszy w słuchawkach; nagranie ląduje
+  w miejscu osi czasu, które wtedy słyszał - z dokładnością do próbki, bez ręcznej kompensacji
+  (szczegóły w „Model czasu”).
+- **Odsłuch szybki, nagranie bezstratne.** Strumień na żywo ukrywa zgubione pakiety;
+  nagranie jest uzupełniane retransmisjami (NACK), bo może przyjść z opóźnieniem.
+- **Tylko kabel do grania na żywo.** Wi-Fi działa, ale z dużym buforem - do nagrywania,
+  nie do odsłuchu.
+
+## Sieć
+
+```
+ węzeł: looper / lanbridge                       recorder (osobna maszyna, zegar)
+┌──────────────────────────┐   audio UDP   ┌────────────────────────────────────┐
+│ wejścia → nadajnik ───────┼──────────────▶│ odbiornik → ścieżki 1-16 → dysk     │
+│                           │               │             ↓                       │
+│ odbiornik ◀── miks ───────┼◀──────────────│ mikser: suwaki, korektor, efekty    │
+│   + własny instrument     │               │   → miks główny (realizator)        │
+│   (lokalnie, 0 opóźnienia)│   sterowanie  │   → miksy odsłuchowe (po 1 na węzeł)│
+│ suwaki: „miks” / „ja”     │◀────TCP──────▶│ sesja, transport, tempo, przyciszenia│
+└──────────────────────────┘               └────────────────────────────────────┘
+```
+
+- **Audio**: własny protokół na UDP (`docs/PROTOCOL.md`), jeden pakiet na okres JACK,
+  bez kompresji (16 kanałów × 48 kHz × 32 bity ≈ 25 Mbit/s). Pole formatu zostawia miejsce
+  na Opus (praca przez internet - później).
+- **Sterowanie**: TCP (sesja, lista strumieni, przypisanie do ścieżek, transport, tempo,
+  przyciszenia odsłuchu), wykrywanie przez mDNS. Etap 1 obywa się bez niego (adresy z CLI).
+- **Wątki**: gniazda obsługują osobne wątki; callback JACK widzi tylko kolejki `rtrb`.
+
+## Odsłuch muzyków
+
+- Realizator ustawia każdemu węzłowi miks odsłuchowy (wysyłki z 16 ścieżek i szyn efektów,
+  stereo). Recorder liczy go i odsyła jednym strumieniem.
+- **Muzyk może tylko przyciszać**: z węzła przychodzi prośba „ścieżka 5: −6 dB w moim
+  odsłuchu”; recorder mnoży wysyłkę realizatora przez to przyciszenie (≤ 0 dB). Nie kosztuje to
+  pasma, a realizator widzi przyciszenia u siebie.
+- Swój instrument muzyk słyszy lokalnie (bez sieci): direct monitor interfejsu albo programowo
+  w węźle. Węzeł ma dwa suwaki: „miks” (to, co przyszło) i „ja” (lokalny sygnał).
+  Ścieżki muzyka są domyślnie wyłączone z jego miksu z sieci (słyszałby się podwójnie).
+
+## Model czasu
+
+Recorder ma zegar próbek `T` (licznik jego wyjścia). Każdy strumień ma znaczniki czasu w
+zegarze nadawcy; odbiornik mapuje je na własny zegar i dopasowuje tempo odtwarzania
+(rozjazd kwarców kart - typowo 10-100 ppm).
+
+1. Recorder wysyła węzłowi miks: pakiet z próbką miksu dla chwili `T`.
+2. Węzeł odtwarza ją; w swoim zegarze `t` wie, którą próbkę `T` właśnie wypuścił
+   (historia odtwarzania).
+3. Muzyk gra do tego, co słyszy. Węzeł, wysyłając wejście z chwili `t`, dopisuje do pakietu
+   `heard` = `T` słyszane wtedy przez muzyka - czyli odtwarzane `L` próbek wcześniej
+   (`L` = opóźnienie wejście+wyjście węzła, z kalibracji jak w looperze).
+4. Recorder kładzie nagranie w `heard`: dokładnie tam, gdzie muzyk grał na osi czasu.
+
+Opóźnienie sieci i buforów nie wpływa na wyrównanie nagrania, tylko na wygodę grania.
+Strumień bez odsłuchu z recordera (`heard` nieznane) jest wyrównywany przez mapowanie zegara
+nadawcy na zegar recordera (jak zwykłe wejście na żywo).
+
+## Mikser
+
+- Ścieżka: wzmocnienie wejściowe, faza, korektor (10 pasm graficznych - oktawy ISO 31 Hz-16 kHz,
+  oraz 4 pasma parametryczne z filtrem górno- i dolnoprzepustowym), wstawki efektów,
+  suwak, panorama, mute/solo, wskaźniki. Wysyłki pre/post na szyny efektów i do odsłuchów.
+- Szyny efektów (pogłos, delay) i miks główny z korektorem i limiterem.
+- Efekty (`crates/dsp`, wspólne z looperem): echo/delay (też ping-pong), chorus, flanger,
+  phaser, tremolo, overdrive, kompresor, bramka, pogłos.
+
+## Crate'y
+
+| Crate | Rola | Stan |
+|---|---|---|
+| `crates/netaudio` | protokół: pakiety, nadajnik, odbiornik z buforem i dopasowaniem zegara, historia odtwarzania; bez JACK | etap 1 |
+| `crates/lanbridge` | mostek JACK ↔ sieć: dowolny program jako węzeł | etap 1 |
+| `crates/dsp` | korektor, efekty, bramka (przeniesiona z loopera) | planowany |
+| `crates/engine` | ścieżki, magnetofon, mikser, odsłuchy, transport; bez JACK, testy offline | planowany |
+| `crates/recorder` | aplikacja: JACK, zapis/odczyt dysku, sesje, GUI (egui), sterowanie | planowany |
+
+## Etapy
+
+1. **Protokół i mostek**: specyfikacja, `netaudio`, `lanbridge`; pomiary opóźnienia i
+   rozjazdu zegarów w pętli zwrotnej, testy z symulowaną siecią (straty, wahania, dryf).
+   ✅ Pakiety (f32/s24, podział na grupy kanałów), odbiornik z interpolacją sinc i
+   regulatorem zegara, historia odtwarzania (`heard`), ping/RTT, mostek JACK.
+   Do zrobienia: pomiary na prawdziwym sprzęcie w LAN, priorytet czasu rzeczywistego
+   wątków sieciowych, ukrywanie strat.
+2. Silnik recordera: 16 ścieżek z sieci i wejść lokalnych, nagrywanie z wyrównaniem czasu,
+   zapis na dysk, sesje.
+3. Mikser z korektorem, GUI.
+4. Miksy odsłuchowe do muzyków, przyciszenia, suwaki „miks”/„ja” w mostku.
+5. Biblioteka efektów (od razu dostępna w looperze).
+6. Integracja z looperem (tempo i transport z recordera, pętle na osobnych ścieżkach).
+7. Magnetofon w pełni: bezstratne uzupełnianie nagrań (NACK), odtwarzanie i dogrywanie,
+   punch-in, eksport.

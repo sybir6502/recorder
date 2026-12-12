@@ -1,0 +1,404 @@
+//! Wire format (see `docs/PROTOCOL.md`). Encoding and decoding never allocate.
+
+pub const MAGIC: [u8; 2] = *b"NA";
+pub const VERSION: u8 = 1;
+/// Largest datagram we send: Ethernet MTU 1500 minus IPv4 (20) and UDP (8) headers.
+pub const MAX_DATAGRAM: usize = 1472;
+pub const HEADER_LEN: usize = 12;
+pub const AUDIO_HEADER_LEN: usize = 40;
+pub const MAX_PAYLOAD: usize = MAX_DATAGRAM - AUDIO_HEADER_LEN;
+pub const MAX_FRAMES: usize = 1024;
+pub const MAX_CHANNELS: usize = 64;
+/// Most samples any valid audio packet can carry (s24 is the densest format).
+pub const MAX_PACKET_SAMPLES: usize = MAX_PAYLOAD / 3;
+/// `heard` value meaning "unknown".
+pub const UNKNOWN: u64 = u64::MAX;
+
+pub const FLAG_RETRANSMIT: u8 = 1;
+
+const KIND_AUDIO: u8 = 1;
+const KIND_NACK: u8 = 2;
+const KIND_PING: u8 = 3;
+const KIND_PONG: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleFormat {
+    F32,
+    S24,
+}
+
+impl SampleFormat {
+    pub fn bytes(self) -> usize {
+        match self {
+            SampleFormat::F32 => 4,
+            SampleFormat::S24 => 3,
+        }
+    }
+
+    /// Most samples of this format one packet can carry.
+    pub fn max_samples(self) -> usize {
+        MAX_PAYLOAD / self.bytes()
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            SampleFormat::F32 => 0,
+            SampleFormat::S24 => 1,
+        }
+    }
+
+    fn from_code(c: u8) -> Option<SampleFormat> {
+        match c {
+            0 => Some(SampleFormat::F32),
+            1 => Some(SampleFormat::S24),
+            _ => None,
+        }
+    }
+}
+
+/// Metadata of one audio packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioHeader {
+    pub stream: u32,
+    pub seq: u32,
+    pub timestamp: u64,
+    pub heard: u64,
+    pub rate: u32,
+    pub frames: u16,
+    pub channels: u8,
+    pub ch_first: u8,
+    pub ch_count: u8,
+    pub format: SampleFormat,
+    pub flags: u8,
+}
+
+/// A decoded audio packet: header plus samples converted to f32, interleaved
+/// (`frames × ch_count`). Plain data, so it can travel through a ring buffer to the
+/// audio thread.
+#[derive(Clone, Copy)]
+pub struct AudioChunk {
+    pub header: AudioHeader,
+    /// When the datagram arrived (`net::now_ns`); not part of the wire format.
+    pub arrival_ns: u64,
+    pub samples: [f32; MAX_PACKET_SAMPLES],
+}
+
+impl AudioChunk {
+    pub const EMPTY: AudioChunk = AudioChunk {
+        header: AudioHeader {
+            stream: 0,
+            seq: 0,
+            timestamp: 0,
+            heard: UNKNOWN,
+            rate: 0,
+            frames: 0,
+            channels: 0,
+            ch_first: 0,
+            ch_count: 0,
+            format: SampleFormat::F32,
+            flags: 0,
+        },
+        arrival_ns: 0,
+        samples: [0.0; MAX_PACKET_SAMPLES],
+    };
+
+    /// The valid samples.
+    pub fn data(&self) -> &[f32] {
+        &self.samples[..self.header.frames as usize * self.header.ch_count as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    Ping { stream: u32, seq: u32, sent: u64 },
+    Pong { stream: u32, seq: u32, sent: u64 },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    TooShort,
+    BadMagic,
+    BadVersion(u8),
+    BadKind(u8),
+    BadHeader,
+    BadLength,
+}
+
+/// What a datagram turned out to be. Audio is decoded in place into a caller's chunk.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decoded {
+    Audio,
+    Control(Control),
+    /// A valid packet kind this build does not handle yet (e.g. Nack).
+    Ignored,
+}
+
+fn put_header(buf: &mut [u8], kind: u8, stream: u32, seq: u32) {
+    buf[0..2].copy_from_slice(&MAGIC);
+    buf[2] = VERSION;
+    buf[3] = kind;
+    buf[4..8].copy_from_slice(&stream.to_le_bytes());
+    buf[8..12].copy_from_slice(&seq.to_le_bytes());
+}
+
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&b[at..at + 8]);
+    u64::from_le_bytes(a)
+}
+
+/// Encodes an audio packet. `samples` are interleaved `frames × ch_count`.
+/// Returns the datagram length, or `None` if it does not fit `buf` / the limits.
+pub fn encode_audio(h: &AudioHeader, samples: &[f32], buf: &mut [u8]) -> Option<usize> {
+    let n = h.frames as usize * h.ch_count as usize;
+    let len = AUDIO_HEADER_LEN + n * h.format.bytes();
+    if samples.len() != n
+        || len > buf.len()
+        || len > MAX_DATAGRAM
+        || !valid_layout(h.frames, h.channels, h.ch_first, h.ch_count)
+    {
+        return None;
+    }
+    put_header(buf, KIND_AUDIO, h.stream, h.seq);
+    buf[12..20].copy_from_slice(&h.timestamp.to_le_bytes());
+    buf[20..28].copy_from_slice(&h.heard.to_le_bytes());
+    buf[28..32].copy_from_slice(&h.rate.to_le_bytes());
+    buf[32..34].copy_from_slice(&h.frames.to_le_bytes());
+    buf[34] = h.channels;
+    buf[35] = h.ch_first;
+    buf[36] = h.ch_count;
+    buf[37] = h.format.code();
+    buf[38] = h.flags;
+    buf[39] = 0;
+    let out = &mut buf[AUDIO_HEADER_LEN..len];
+    match h.format {
+        SampleFormat::F32 => {
+            for (d, s) in out.chunks_exact_mut(4).zip(samples) {
+                d.copy_from_slice(&s.to_le_bytes());
+            }
+        }
+        SampleFormat::S24 => {
+            for (d, s) in out.chunks_exact_mut(3).zip(samples) {
+                let v = (s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+                d.copy_from_slice(&v.to_le_bytes()[..3]);
+            }
+        }
+    }
+    Some(len)
+}
+
+fn valid_layout(frames: u16, channels: u8, ch_first: u8, ch_count: u8) -> bool {
+    let frames = frames as usize;
+    let channels = channels as usize;
+    (1..=MAX_FRAMES).contains(&frames)
+        && (1..=MAX_CHANNELS).contains(&channels)
+        && ch_count >= 1
+        && ch_first as usize + ch_count as usize <= channels
+}
+
+pub fn encode_ping(stream: u32, seq: u32, sent: u64, buf: &mut [u8]) -> usize {
+    put_header(buf, KIND_PING, stream, seq);
+    buf[12..20].copy_from_slice(&sent.to_le_bytes());
+    20
+}
+
+pub fn encode_pong(stream: u32, seq: u32, sent: u64, buf: &mut [u8]) -> usize {
+    put_header(buf, KIND_PONG, stream, seq);
+    buf[12..20].copy_from_slice(&sent.to_le_bytes());
+    20
+}
+
+/// Decodes a datagram. Audio goes into `chunk` (samples converted to f32); anything
+/// malformed is rejected without touching more than the chunk.
+pub fn decode(b: &[u8], chunk: &mut AudioChunk) -> Result<Decoded, DecodeError> {
+    if b.len() < HEADER_LEN {
+        return Err(DecodeError::TooShort);
+    }
+    if b[0..2] != MAGIC {
+        return Err(DecodeError::BadMagic);
+    }
+    if b[2] != VERSION {
+        return Err(DecodeError::BadVersion(b[2]));
+    }
+    let stream = u32_at(b, 4);
+    let seq = u32_at(b, 8);
+    match b[3] {
+        KIND_AUDIO => {
+            if b.len() < AUDIO_HEADER_LEN {
+                return Err(DecodeError::TooShort);
+            }
+            let format = SampleFormat::from_code(b[37]).ok_or(DecodeError::BadHeader)?;
+            let h = AudioHeader {
+                stream,
+                seq,
+                timestamp: u64_at(b, 12),
+                heard: u64_at(b, 20),
+                rate: u32_at(b, 28),
+                frames: u16::from_le_bytes([b[32], b[33]]),
+                channels: b[34],
+                ch_first: b[35],
+                ch_count: b[36],
+                format,
+                flags: b[38],
+            };
+            if !valid_layout(h.frames, h.channels, h.ch_first, h.ch_count) {
+                return Err(DecodeError::BadHeader);
+            }
+            let n = h.frames as usize * h.ch_count as usize;
+            let payload = &b[AUDIO_HEADER_LEN..];
+            if payload.len() != n * format.bytes() || n > MAX_PACKET_SAMPLES {
+                return Err(DecodeError::BadLength);
+            }
+            match format {
+                SampleFormat::F32 => {
+                    for (d, s) in chunk.samples[..n].iter_mut().zip(payload.chunks_exact(4)) {
+                        let v = f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                        // NaN/inf from the network must not reach the mixer.
+                        *d = if v.is_finite() { v } else { 0.0 };
+                    }
+                }
+                SampleFormat::S24 => {
+                    for (d, s) in chunk.samples[..n].iter_mut().zip(payload.chunks_exact(3)) {
+                        let v = i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8;
+                        *d = v as f32 / 8_388_607.0;
+                    }
+                }
+            }
+            chunk.header = h;
+            Ok(Decoded::Audio)
+        }
+        KIND_PING | KIND_PONG => {
+            if b.len() < 20 {
+                return Err(DecodeError::TooShort);
+            }
+            let sent = u64_at(b, 12);
+            Ok(Decoded::Control(if b[3] == KIND_PING {
+                Control::Ping { stream, seq, sent }
+            } else {
+                Control::Pong { stream, seq, sent }
+            }))
+        }
+        KIND_NACK => Ok(Decoded::Ignored),
+        k => Err(DecodeError::BadKind(k)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(format: SampleFormat, frames: u16, ch_count: u8) -> AudioHeader {
+        AudioHeader {
+            stream: 0xDEAD_BEEF,
+            seq: 7,
+            timestamp: 1 << 40,
+            heard: 12345,
+            rate: 48_000,
+            frames,
+            channels: 8,
+            ch_first: 2,
+            ch_count,
+            format,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn f32_roundtrip_is_exact() {
+        let h = header(SampleFormat::F32, 64, 5);
+        let samples: Vec<f32> = (0..320).map(|i| (i as f32 * 0.01).sin()).collect();
+        let mut buf = [0u8; MAX_DATAGRAM];
+        let len = encode_audio(&h, &samples, &mut buf).unwrap();
+        assert_eq!(len, 40 + 320 * 4);
+        let mut c = Box::new(AudioChunk::EMPTY);
+        assert_eq!(decode(&buf[..len], &mut c), Ok(Decoded::Audio));
+        assert_eq!(c.header, h);
+        assert_eq!(c.data(), &samples[..]);
+    }
+
+    #[test]
+    fn s24_roundtrip_is_close() {
+        let h = header(SampleFormat::S24, 64, 6);
+        let samples: Vec<f32> = (0..384).map(|i| (i as f32 * 0.37).sin() * 0.9).collect();
+        let mut buf = [0u8; MAX_DATAGRAM];
+        let len = encode_audio(&h, &samples, &mut buf).unwrap();
+        let mut c = Box::new(AudioChunk::EMPTY);
+        decode(&buf[..len], &mut c).unwrap();
+        for (a, b) in c.data().iter().zip(&samples) {
+            assert!((a - b).abs() < 1.0 / 8_000_000.0);
+        }
+        // Full scale and negative extremes survive the sign extension.
+        let h = AudioHeader {
+            frames: 1,
+            ch_count: 3,
+            ..h
+        };
+        let len = encode_audio(&h, &[1.0, -1.0, -2.0], &mut buf).unwrap();
+        decode(&buf[..len], &mut c).unwrap();
+        assert_eq!(c.data(), &[1.0, -1.0, -1.0]);
+    }
+
+    #[test]
+    fn oversized_and_invalid_packets_are_refused() {
+        let mut buf = [0u8; 4096];
+        let big = vec![0.0; 64 * 8];
+        assert!(encode_audio(&header(SampleFormat::F32, 64, 8), &big, &mut buf).is_none());
+        let bad = AudioHeader {
+            ch_first: 7,
+            ..header(SampleFormat::F32, 4, 2)
+        };
+        assert!(encode_audio(&bad, &[0.0; 8], &mut buf).is_none());
+    }
+
+    #[test]
+    fn decoder_rejects_garbage() {
+        let mut c = Box::new(AudioChunk::EMPTY);
+        let h = header(SampleFormat::F32, 4, 2);
+        let mut buf = [0u8; MAX_DATAGRAM];
+        let len = encode_audio(&h, &[0.5; 8], &mut buf).unwrap();
+        assert_eq!(decode(&buf[..len - 1], &mut c), Err(DecodeError::BadLength));
+        assert_eq!(decode(&buf[..5], &mut c), Err(DecodeError::TooShort));
+        let mut b = buf;
+        b[0] = b'X';
+        assert_eq!(decode(&b[..len], &mut c), Err(DecodeError::BadMagic));
+        let mut b = buf;
+        b[35] = 7; // ch_first + ch_count > channels
+        assert_eq!(decode(&b[..len], &mut c), Err(DecodeError::BadHeader));
+        let mut b = buf;
+        b[40..44].copy_from_slice(&f32::NAN.to_le_bytes());
+        decode(&b[..len], &mut c).unwrap();
+        assert_eq!(c.data()[0], 0.0);
+        // Every truncation of a valid packet is either an error or never panics.
+        for l in 0..len {
+            let _ = decode(&buf[..l], &mut c);
+        }
+    }
+
+    #[test]
+    fn ping_pong_roundtrip() {
+        let mut buf = [0u8; 64];
+        let mut c = Box::new(AudioChunk::EMPTY);
+        let n = encode_ping(1, 2, 3, &mut buf);
+        assert_eq!(
+            decode(&buf[..n], &mut c),
+            Ok(Decoded::Control(Control::Ping {
+                stream: 1,
+                seq: 2,
+                sent: 3
+            }))
+        );
+        let n = encode_pong(1, 2, 3, &mut buf);
+        assert_eq!(
+            decode(&buf[..n], &mut c),
+            Ok(Decoded::Control(Control::Pong {
+                stream: 1,
+                seq: 2,
+                sent: 3
+            }))
+        );
+    }
+}
