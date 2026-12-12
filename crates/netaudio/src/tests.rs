@@ -628,3 +628,41 @@ fn resumes_after_a_dropout_without_a_click() {
     let worst = tail.iter().map(|(y, s)| (y - s).abs()).fold(0.0, f32::max);
     assert!(worst < 2e-3, "after the dropout: {worst}");
 }
+
+/// The `heard` of the packets maps to the playback position: the receiver's own clock
+/// that the sender's musician heard while playing the frame now coming out.
+#[test]
+fn reports_heard_of_the_playout() {
+    let stats = Arc::new(Stats::default());
+    let mut rx = Receiver::new(ReceiverConfig::new(1, FS, 128), stats);
+    let mut out = vec![0.0f32; BLOCK];
+    let offset = 5_000_000u64;
+    let mut heard = Vec::new();
+    for k in 0..200u64 {
+        let ts = 10_000 + k * BLOCK as u64;
+        let mut c = chunk(1, k as u32, ts, BLOCK, 1);
+        // Some packets do not know it; the others carry their first frame's.
+        if k % 3 != 0 {
+            c.header.heard = ts + offset;
+        }
+        let mut p = None;
+        assert_no_alloc(|| {
+            rx.push(&c);
+            p = rx.process(&mut [&mut out[..]], BLOCK, k * 1_333_333);
+        });
+        let p = p.unwrap();
+        if k > 0 {
+            heard.push((p.pos, p.heard.unwrap()));
+        }
+    }
+    for (pos, h) in heard {
+        assert!((h - (pos + offset as f64)).abs() < 1e-6, "{pos} {h}");
+    }
+    // A new stream without `heard` forgets the old one.
+    let c = chunk(2, 0, 50, BLOCK, 1);
+    rx.push(&c);
+    assert_eq!(
+        rx.process(&mut [&mut out[..]], BLOCK, 0).unwrap().heard,
+        None
+    );
+}

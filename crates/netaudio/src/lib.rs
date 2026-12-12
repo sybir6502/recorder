@@ -16,7 +16,7 @@ pub mod stats;
 
 pub use history::PlayoutHistory;
 pub use net::{
-    RecvWorker, SendQueue, SendWorker, SenderConfig, random_stream_id, receiver_link, sender,
+    Peer, RecvWorker, SendQueue, SendWorker, SenderConfig, random_stream_id, receiver_link, sender,
     set_low_latency,
 };
 pub use packet::{AudioChunk, SampleFormat, UNKNOWN};

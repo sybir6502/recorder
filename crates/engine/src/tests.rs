@@ -352,3 +352,83 @@ fn non_finite_input_is_silenced() {
     let (l, _) = run_const(&mut engine, &[f32::NAN], 10);
     assert_eq!(l, 0.0);
 }
+
+/// Runs with constant inputs and two monitor mixes; returns the last frame of the main
+/// left channel and of the monitors' left and right channels.
+fn run_monitors(engine: &mut Engine, values: &[f32], blocks: usize) -> (f32, [[f32; 2]; 2]) {
+    let ins: Vec<Vec<f32>> = values.iter().map(|&v| vec![v; BLOCK]).collect();
+    let ins: Vec<&[f32]> = ins.iter().map(|v| &v[..]).collect();
+    let mut bufs = vec![vec![0.0f32; BLOCK]; 6];
+    for _ in 0..blocks {
+        let [l, r, a, b, c, d] = &mut bufs[..] else {
+            unreachable!()
+        };
+        assert_no_alloc(|| {
+            engine.process_with_monitors(
+                &ins,
+                &mut [&mut l[..], &mut r[..]],
+                &mut [&mut a[..], &mut b[..], &mut c[..], &mut d[..]],
+                BLOCK,
+            )
+        });
+    }
+    let last = |k: usize| bufs[k][BLOCK - 1];
+    (last(0), [[last(2), last(3)], [last(4), last(5)]])
+}
+
+#[test]
+fn monitor_mixes_follow_sends_and_mute_but_not_solo() {
+    let (mut engine, mut control, _writer) = new(Config::new(FS, 2, temp_dir("monitors")));
+    let mut strips = [Strip::default(); 2];
+    strips[0].pan = -1.0;
+    strips[1].pan = 1.0;
+    let send_strips = |control: &mut Control, strips: &[Strip; 2]| {
+        for (track, &strip) in strips.iter().enumerate() {
+            assert!(control.send(Command::Strip { track, strip }));
+        }
+    };
+    for k in 0..2 {
+        control.send(Command::Assign {
+            track: k,
+            input: Some(k),
+        });
+    }
+    send_strips(&mut control, &strips);
+    let mut gains = [0.0; TRACKS];
+    gains[0] = 1.0;
+    control.send(Command::Sends { monitor: 0, gains });
+    gains = [0.0; TRACKS];
+    gains[0] = 0.5;
+    gains[1] = 1.0;
+    control.send(Command::Sends { monitor: 1, gains });
+    let (_, m) = run_monitors(&mut engine, &[0.1, 0.2], 50);
+    near(m[0][0], 0.1);
+    near(m[0][1], 0.0);
+    near(m[1][0], 0.05);
+    near(m[1][1], 0.2);
+
+    // Solo is for the engineer only; mute and the fader reach the monitors too.
+    strips[1].solo = true;
+    send_strips(&mut control, &strips);
+    let (main_l, m) = run_monitors(&mut engine, &[0.1, 0.2], 50);
+    near(main_l, 0.0);
+    near(m[1][0], 0.05);
+    strips[1].solo = false;
+    strips[0].mute = true;
+    strips[1].fader_db = -6.0;
+    send_strips(&mut control, &strips);
+    let (_, m) = run_monitors(&mut engine, &[0.1, 0.2], 50);
+    near(m[0][0], 0.0);
+    near(m[1][0], 0.0);
+    near(m[1][1], 0.2 * db_gain(-6.0));
+
+    // A monitor mix never exceeds −1 dBFS either.
+    gains = [0.0; TRACKS];
+    gains[1] = MAX_SEND;
+    control.send(Command::Sends { monitor: 1, gains });
+    strips[1].fader_db = FADER_MAX_DB;
+    strips[1].trim_db = 24.0;
+    send_strips(&mut control, &strips);
+    let (_, m) = run_monitors(&mut engine, &[0.1, 0.5], 50);
+    assert!(m[1][1] <= db_gain(-1.0) + 1e-6, "{}", m[1][1]);
+}

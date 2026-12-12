@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use crate::mix::{MasterState, StripState};
+use crate::mix::{Buses, MONITORS, MasterState, StripState};
 use crate::{Command, Config, GAP_MAX, Msg, Status, TRACKS, gap_marker, note};
 
 /// Longest piece of a host block processed at once.
@@ -44,8 +44,9 @@ pub struct Engine {
     block: Vec<f32>,
     strips: Vec<StripState>,
     master: MasterState,
-    bus_l: Vec<f32>,
-    bus_r: Vec<f32>,
+    buses: Buses,
+    /// Limiters of the monitor mixes.
+    monitor_limiters: Vec<dsp::Limiter>,
 }
 
 impl Engine {
@@ -72,8 +73,18 @@ impl Engine {
                 .map(|_| StripState::new(cfg.sample_rate))
                 .collect(),
             master: MasterState::new(cfg.sample_rate),
-            bus_l: vec![0.0; CHUNK],
-            bus_r: vec![0.0; CHUNK],
+            buses: Buses::new(CHUNK),
+            monitor_limiters: (0..MONITORS)
+                .map(|_| dsp::Limiter::new(cfg.sample_rate))
+                .collect(),
+        }
+    }
+
+    /// Sets the latency of an input directly (see [`Command::Latency`]), from the audio
+    /// thread, e.g. derived from a network stream's `heard`. Real-time safe.
+    pub fn set_latency(&mut self, input: usize, frames: u32) {
+        if let Some(l) = self.latency.get_mut(input) {
+            *l = frames;
         }
     }
 
@@ -101,6 +112,11 @@ impl Engine {
                 }
             }
             Command::Master(m) => self.master.set(&m),
+            Command::Sends { monitor, gains } if monitor < MONITORS => {
+                for (s, g) in self.strips.iter_mut().zip(gains) {
+                    s.set_send(monitor, g);
+                }
+            }
             _ => {}
         }
     }
@@ -157,22 +173,38 @@ impl Engine {
     /// `outs[1]` get the left and right master channel (a single output gets both, mixed);
     /// further outputs are silent. Audio-thread safe: no allocation, locks or I/O.
     pub fn process(&mut self, inputs: &[&[f32]], outs: &mut [&mut [f32]], frames: usize) {
+        self.process_with_monitors(inputs, outs, &mut [], frames);
+    }
+
+    /// Like [`Engine::process`], and renders the monitor mixes: `monitors[2m]` and
+    /// `monitors[2m + 1]` get the left and right channel of mix `m` (mixes without
+    /// buffers are skipped). Audio-thread safe.
+    pub fn process_with_monitors(
+        &mut self,
+        inputs: &[&[f32]],
+        outs: &mut [&mut [f32]],
+        monitors: &mut [&mut [f32]],
+        frames: usize,
+    ) {
         while let Ok(c) = self.commands.pop() {
             self.apply(c);
         }
         for o in outs.iter_mut() {
             o[..frames].fill(0.0);
         }
+        for o in monitors.iter_mut() {
+            o[..frames].fill(0.0);
+        }
         // Long host blocks are handled in pieces of the scratch size.
         let mut done = 0;
         while done < frames {
             let n = (frames - done).min(CHUNK);
-            self.bus_l[..n].fill(0.0);
-            self.bus_r[..n].fill(0.0);
+            self.buses.clear(n);
             for track in 0..TRACKS {
                 self.track_block(track, inputs, done, n);
             }
             self.master_block(outs, done, n);
+            self.monitor_block(monitors, done, n);
             done += n;
         }
         self.clock += frames as u64;
@@ -183,8 +215,24 @@ impl Engine {
         }
     }
 
+    fn monitor_block(&mut self, monitors: &mut [&mut [f32]], at: usize, n: usize) {
+        for (m, pair) in monitors
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+            .take(MONITORS)
+        {
+            let [l, r] = &mut self.buses.monitors[m];
+            let (l, r) = (&mut l[..n], &mut r[..n]);
+            self.monitor_limiters[m].process(l, r);
+            pair[0][at..at + n].copy_from_slice(l);
+            pair[1][at..at + n].copy_from_slice(r);
+        }
+    }
+
     fn master_block(&mut self, outs: &mut [&mut [f32]], at: usize, n: usize) {
-        let (l, r) = (&mut self.bus_l[..n], &mut self.bus_r[..n]);
+        let (l, r) = (&mut self.buses.main_l[..n], &mut self.buses.main_r[..n]);
         let gain = self.master.process(l, r);
         if gain < 1.0 {
             note(&self.status.reduction, -dsp::gain_to_db(gain));
@@ -230,11 +278,7 @@ impl Engine {
         }
         if src.is_some() {
             // Recording took the dry signal; now the block becomes the mix.
-            let peak = self.strips[track].mix(
-                &mut self.block[..n],
-                &mut self.bus_l[..n],
-                &mut self.bus_r[..n],
-            );
+            let peak = self.strips[track].mix(&mut self.block, &mut self.buses, n);
             note(&self.status.post_peaks[track], peak);
         }
     }

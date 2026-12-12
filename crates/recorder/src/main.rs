@@ -13,7 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use netaudio::net::now_ns;
-use netaudio::{AudioChunk, Receiver, ReceiverConfig, Stats};
+use netaudio::{
+    AudioChunk, Peer, Receiver, ReceiverConfig, SampleFormat, SendQueue, SenderConfig, Stats,
+    UNKNOWN,
+};
 
 use session::{Session, Source};
 
@@ -40,13 +43,24 @@ struct Args {
     no_connect: bool,
 }
 
-/// One UDP port: its receive thread's queue and the audio-thread receiver.
+/// Longest network latency accepted from a stream's `heard`; beyond it the stream is
+/// recorded like a live input.
+const MAX_HEARD_LATENCY_S: f64 = 2.0;
+
+/// One UDP port: its receive thread's queue, the audio-thread receiver and the monitor
+/// mix sent back to whoever streams to it.
 struct NetSource {
     port: u16,
     incoming: rtrb::Consumer<AudioChunk>,
     receiver: Receiver,
     bufs: Vec<Vec<f32>>,
     stats: Arc<Stats>,
+    /// Engine input slots of the stream's channels.
+    slots: Vec<usize>,
+    /// Sender of the monitor mix; none past `engine::MONITORS` ports.
+    monitor: Option<SendQueue>,
+    /// A stream is coming in (so someone hears the monitor mix).
+    running: bool,
 }
 
 /// What the UI shows about a network input.
@@ -86,13 +100,39 @@ fn main() -> Result<()> {
     let mut threads = Vec::new();
     let mut rt_error = None;
     let mut sources = Vec::new();
-    for n in &session.network {
+    for (index, n) in session.network.iter().enumerate() {
         let addr = SocketAddr::from(([0, 0, 0, 0], n.port));
         let socket = UdpSocket::bind(addr).with_context(|| format!("port {}", n.port))?;
         netaudio::set_low_latency(&socket);
         let stats = Arc::new(Stats::default());
+        let peer = Arc::new(Peer::default());
+        // The monitor mix goes back from the same port to wherever the stream comes from.
+        let monitor = if index < engine::MONITORS {
+            let cfg = SenderConfig {
+                stream: netaudio::random_stream_id(),
+                channels: 2,
+                sample_rate,
+                format: SampleFormat::F32,
+                max_block_frames: MAX_BLOCK,
+                dest: addr,
+                ping_every: None,
+            };
+            let (queue, worker) = netaudio::sender(cfg, socket.try_clone()?, stats.clone());
+            let (handle, rt) = worker
+                .to_peer(peer.clone())
+                .spawn_realtime(stop.clone(), net_prio)?;
+            threads.push(handle);
+            if let Err(e) = rt {
+                rt_error = Some(e);
+            }
+            Some(queue)
+        } else {
+            None
+        };
         let (incoming, worker) = netaudio::receiver_link(socket, None, stats.clone());
-        let (handle, rt) = worker.spawn_realtime(stop.clone(), net_prio)?;
+        let (handle, rt) = worker
+            .with_peer(peer.clone())
+            .spawn_realtime(stop.clone(), net_prio)?;
         threads.push(handle);
         if let Err(e) = rt {
             rt_error = Some(e);
@@ -107,6 +147,14 @@ fn main() -> Result<()> {
             ),
             bufs: vec![vec![0.0; MAX_BLOCK]; n.channels],
             stats,
+            slots: slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| matches!(s, Source::Net { port, .. } if *port == n.port))
+                .map(|(i, _)| i)
+                .collect(),
+            monitor,
+            running: false,
         });
     }
     let net_views: Vec<NetView> = sources
@@ -143,10 +191,23 @@ fn main() -> Result<()> {
         control.send(engine::Command::Strip { track, strip });
     }
     control.send(engine::Command::Master(session.master));
+    for m in 0..session.network.len().min(engine::MONITORS) {
+        control.send(engine::Command::Sends {
+            monitor: m,
+            gains: session.monitor_gains(m),
+        });
+    }
 
     threads.push(writer.spawn(stop.clone())?);
 
     let mut last: Option<(u32, u64)> = None; // frame time and length of the previous cycle
+    let mut clock = 0u64; // JACK frame time extended to 64 bits: the monitor mixes' clock
+    let max_heard_latency = (MAX_HEARD_LATENCY_S * sample_rate as f64) as u64;
+    let out_latency = engine.output_latency() as u64;
+    // Monitor mix `m` (left, right) for network port `m`.
+    let mut mon_bufs: Vec<[Vec<f32>; 2]> = (0..sources.len().min(engine::MONITORS))
+        .map(|_| [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]])
+        .collect();
     let process = jack::contrib::ClosureProcessHandler::new(
         move |_: &jack::Client, ps: &jack::ProcessScope| {
             let frames = ps.n_frames() as usize;
@@ -164,6 +225,10 @@ fn main() -> Result<()> {
             let skipped = last.map_or(0, |(prev, len)| {
                 (frame_time.wrapping_sub(prev) as u64).saturating_sub(len)
             });
+            clock = match last {
+                Some((prev, _)) => clock + frame_time.wrapping_sub(prev) as u64,
+                None => frame_time as u64,
+            };
             last = Some((frame_time, frames as u64));
             let locals: [&[f32]; MAX_SLOTS] =
                 std::array::from_fn(|i| in_ports.get(i).map_or(&[][..], |p| p.as_slice(ps)));
@@ -178,7 +243,18 @@ fn main() -> Result<()> {
                     let mut bufs: [&mut [f32]; MAX_SLOTS] = std::array::from_fn(|_| {
                         it.next().map_or(&mut [][..], |b| &mut b[..frames])
                     });
-                    s.receiver.process(&mut bufs[..n], frames, now);
+                    let playout = s.receiver.process(&mut bufs[..n], frames, now);
+                    s.running = playout.is_some();
+                    // A musician who hears our monitor mix played this along with the mix
+                    // frame `heard`; record it where that frame's material was mixed.
+                    let latency = playout
+                        .and_then(|p| p.heard)
+                        .map(|h| (clock + out_latency) as f64 - h)
+                        .filter(|l| *l >= 0.0 && *l <= max_heard_latency as f64)
+                        .map_or(0, |l| l.round() as u32);
+                    for &slot in &s.slots {
+                        engine.set_latency(slot, latency);
+                    }
                 }
                 let mut slot = slot_map.iter();
                 let inputs: [&[f32]; MAX_SLOTS] = std::array::from_fn(|_| match slot.next() {
@@ -186,7 +262,27 @@ fn main() -> Result<()> {
                     Some(&(src, ch)) => &sources[src].bufs[ch][..frames],
                     None => &[][..],
                 });
-                engine.process(&inputs[..slot_map.len()], &mut outs, frames);
+                let n_mon = mon_bufs.len();
+                let mut mon = mon_bufs.iter_mut();
+                let mut pairs: [[&mut [f32]; 2]; engine::MONITORS] = std::array::from_fn(|_| {
+                    mon.next().map_or([&mut [][..], &mut [][..]], |[l, r]| {
+                        [&mut l[..frames], &mut r[..frames]]
+                    })
+                });
+                let monitors = &mut pairs.as_flattened_mut()[..2 * n_mon];
+                engine.process_with_monitors(
+                    &inputs[..slot_map.len()],
+                    &mut outs,
+                    monitors,
+                    frames,
+                );
+                for (s, [l, r]) in sources.iter_mut().zip(mon_bufs.iter()) {
+                    if let Some(q) = s.monitor.as_mut()
+                        && s.running
+                    {
+                        q.push(clock, UNKNOWN, &[&l[..frames], &r[..frames]], frames);
+                    }
+                }
             });
             jack::Control::Continue
         },

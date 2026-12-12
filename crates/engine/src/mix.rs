@@ -1,8 +1,12 @@
-//! Mixer: a channel strip per track and the master bus.
+//! Mixer: a channel strip per track, the master bus and the monitor mixes.
 //!
 //! Track: source → trim and polarity → equaliser → fader (with mute and solo) → pan →
 //! master. Master: equaliser → fader → limiter → outputs. Recording takes the source before
 //! all of this, so the mix stays non-destructive. Every change glides (no clicks).
+//!
+//! Monitor mixes (one per musician): each track after its fader and pan (mute applies,
+//! solo does not - it is only for the engineer's ears) times a send gain per mix, then a
+//! limiter.
 
 use dsp::{Eq, EqSettings, Limiter, Ramp, db_to_gain, pan_gains};
 
@@ -14,6 +18,10 @@ pub const FADER_MAX_DB: f32 = 10.0;
 pub const TRIM_MAX_DB: f32 = 24.0;
 /// Time of a gain, pan, mute or solo change.
 const RAMP_S: f32 = 0.01;
+/// Number of monitor mixes.
+pub const MONITORS: usize = 8;
+/// Highest send gain (+10 dB).
+pub const MAX_SEND: f32 = 3.162_277_7;
 
 /// Mixer settings of one track.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,7 +101,11 @@ fn trim_gain(s: &Strip) -> f32 {
 pub(crate) struct StripState {
     pub settings: Strip,
     pre: Ramp,
+    /// Fader with mute and solo (main mix).
     post: Ramp,
+    /// Fader with mute only (monitor mixes).
+    mon: Ramp,
+    sends: [Ramp; MONITORS],
     left: Ramp,
     right: Ramp,
     eq: Eq,
@@ -108,6 +120,8 @@ impl StripState {
             settings: s,
             pre: ramp(trim_gain(&s)),
             post: ramp(fader_gain(s.fader_db)),
+            mon: ramp(fader_gain(s.fader_db)),
+            sends: [ramp(0.0); MONITORS],
             left: ramp(l),
             right: ramp(r),
             eq: Eq::new(sample_rate),
@@ -127,25 +141,100 @@ impl StripState {
     pub fn audible(&mut self, soloing: bool) {
         let s = &self.settings;
         let on = !s.mute && (s.solo || !soloing);
-        self.post.set(if on { fader_gain(s.fader_db) } else { 0.0 });
+        let fader = fader_gain(s.fader_db);
+        self.post.set(if on { fader } else { 0.0 });
+        self.mon.set(if s.mute { 0.0 } else { fader });
     }
 
-    /// Mixes `buf` (the track's source; overwritten) into the bus. Returns the post-fader
-    /// peak.
-    pub fn mix(&mut self, buf: &mut [f32], bus_l: &mut [f32], bus_r: &mut [f32]) -> f32 {
-        if self.post.is_steady() && self.post.value() == 0.0 {
+    /// Sets the linear send gain of this track to monitor mix `m`.
+    pub fn set_send(&mut self, m: usize, gain: f32) {
+        let g = if gain.is_finite() {
+            gain.clamp(0.0, MAX_SEND)
+        } else {
+            0.0
+        };
+        if let Some(r) = self.sends.get_mut(m) {
+            r.set(g);
+        }
+    }
+
+    /// Mixes `buf` (the track's source; overwritten) into the main bus and the monitor
+    /// buses. Returns the post-fader peak.
+    pub fn mix(&mut self, buf: &mut [f32], bus: &mut Buses, n: usize) -> f32 {
+        let silent = |r: &Ramp| r.is_steady() && r.value() == 0.0;
+        let main_on = !silent(&self.post);
+        let mon_on = !silent(&self.mon) && !self.sends.iter().all(silent);
+        if !main_on && !mon_on {
             return 0.0;
         }
+        let buf = &mut buf[..n];
         self.pre.apply(buf);
         self.eq.process(buf);
-        self.post.apply(buf);
+        let (pl, pr) = (&mut bus.pan_l[..n], &mut bus.pan_r[..n]);
+        for (l, r) in pl.iter_mut().zip(pr.iter_mut()) {
+            *l = self.left.tick();
+            *r = self.right.tick();
+        }
         let mut peak = 0.0f32;
-        for ((&x, l), r) in buf.iter().zip(bus_l.iter_mut()).zip(bus_r.iter_mut()) {
-            peak = peak.max(x.abs());
-            *l += x * self.left.tick();
-            *r += x * self.right.tick();
+        if main_on {
+            let (ml, mr) = (&mut bus.main_l[..n], &mut bus.main_r[..n]);
+            for k in 0..n {
+                let y = buf[k] * self.post.tick();
+                peak = peak.max(y.abs());
+                ml[k] += y * pl[k];
+                mr[k] += y * pr[k];
+            }
+        }
+        if mon_on {
+            let g = &mut bus.post[..n];
+            for (g, &x) in g.iter_mut().zip(buf.iter()) {
+                *g = x * self.mon.tick();
+            }
+            for (send, [ml, mr]) in self.sends.iter_mut().zip(bus.monitors.iter_mut()) {
+                if silent(send) {
+                    continue;
+                }
+                for k in 0..n {
+                    let v = g[k] * send.tick();
+                    ml[k] += v * pl[k];
+                    mr[k] += v * pr[k];
+                }
+            }
         }
         peak
+    }
+}
+
+/// Mix buses and scratch space for one chunk.
+pub(crate) struct Buses {
+    pub main_l: Vec<f32>,
+    pub main_r: Vec<f32>,
+    pub monitors: Vec<[Vec<f32>; 2]>,
+    pan_l: Vec<f32>,
+    pan_r: Vec<f32>,
+    post: Vec<f32>,
+}
+
+impl Buses {
+    pub fn new(frames: usize) -> Buses {
+        let buf = || vec![0.0; frames];
+        Buses {
+            main_l: buf(),
+            main_r: buf(),
+            monitors: (0..MONITORS).map(|_| [buf(), buf()]).collect(),
+            pan_l: buf(),
+            pan_r: buf(),
+            post: buf(),
+        }
+    }
+
+    pub fn clear(&mut self, n: usize) {
+        self.main_l[..n].fill(0.0);
+        self.main_r[..n].fill(0.0);
+        for [l, r] in self.monitors.iter_mut() {
+            l[..n].fill(0.0);
+            r[..n].fill(0.0);
+        }
     }
 }
 

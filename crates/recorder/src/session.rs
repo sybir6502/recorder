@@ -132,6 +132,20 @@ impl Session {
         self.mix.truncate(TRACKS);
     }
 
+    /// Tracks fed by network input `net` (0-based).
+    pub fn own_tracks(&self, net: usize) -> std::ops::Range<usize> {
+        self.network
+            .get(net)
+            .map_or(0..0, |n| n.first_track - 1..n.first_track - 1 + n.channels)
+    }
+
+    /// Send gains of the monitor mix for network input `net`: the main mix without the
+    /// musician's own tracks (they hear themselves locally).
+    pub fn monitor_gains(&self, net: usize) -> [f32; TRACKS] {
+        let own = self.own_tracks(net);
+        std::array::from_fn(|t| if own.contains(&t) { 0.0 } else { 1.0 })
+    }
+
     pub fn save(&self, dir: &Path) -> Result<()> {
         let path = dir.join(FILE);
         let tmp: PathBuf = dir.join(format!("{FILE}.tmp"));

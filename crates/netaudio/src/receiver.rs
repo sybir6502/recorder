@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use crate::conceal;
 use crate::interp::{HALF, SincTable, TAPS};
-use crate::packet::{AudioChunk, FLAG_BLOCK_END};
+use crate::packet::{AudioChunk, FLAG_BLOCK_END, UNKNOWN};
 use crate::stats::Stats;
 
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +47,9 @@ pub struct Playout {
     pub pos: f64,
     /// Sender frames per output frame.
     pub ratio: f64,
+    /// The `heard` of the first output frame: the receiver's own clock that the sender's
+    /// musician heard while playing it (from the packets' `heard`; `None` if unknown).
+    pub heard: Option<f64>,
 }
 
 /// Fill smoothing time constant, seconds.
@@ -190,6 +193,8 @@ pub struct Receiver {
     /// Largest packet seen: a lower bound of the sender block while there are no
     /// block-end flags.
     largest_packet: u32,
+    /// `heard` of the newest packet that had one: (its first frame + `BIAS`, heard).
+    heard: Option<(u64, u64)>,
     integ: f64,
     ratio: f64,
     kp: f64,
@@ -248,6 +253,7 @@ impl Receiver {
             span_next: 0,
             block_end: 0,
             largest_packet: 0,
+            heard: None,
             integ: 0.0,
             ratio: 1.0,
             kp: 2.0 * DAMPING * wn / fs,
@@ -461,6 +467,7 @@ impl Receiver {
             self.send_block = 0;
             self.spans = [0; SPANS];
             self.largest_packet = 0;
+            self.heard = None;
             self.sync_to(end);
             self.stats.stream.store(h.stream as u64, Relaxed);
         }
@@ -520,6 +527,9 @@ impl Receiver {
             self.newest = end;
         }
         self.largest_packet = self.largest_packet.max(h.frames as u32);
+        if h.heard != UNKNOWN && self.heard.is_none_or(|(t, _)| ts >= t) {
+            self.heard = Some((ts, h.heard));
+        }
         if h.flags & FLAG_BLOCK_END != 0 {
             self.note_block_end(end);
         }
@@ -629,9 +639,16 @@ impl Receiver {
         self.stats
             .ratio_ppb
             .store(((self.ratio - 1.0) * 1e9).round() as i64, Relaxed);
+        let pos = self.pos_i as f64 + self.pos_f;
         let start = Playout {
-            pos: (self.pos_i as f64 - BIAS as f64) + self.pos_f,
+            pos: pos - BIAS as f64,
             ratio: self.ratio,
+            // Both clocks advance a frame per frame (to within ppm), so the newest
+            // packet's `heard` extends to the read position a few milliseconds away.
+            heard: self
+                .heard
+                .map(|(t, h)| h as f64 + (pos - t as f64))
+                .filter(|h| *h >= 0.0),
         };
 
         // Playback. Every frame the interpolator reads in this block is made final first

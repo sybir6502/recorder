@@ -136,7 +136,21 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
    - 3c. `recorder`: GUI - transport, uzbrajanie, konsola, panel korektora, stan sieci.
      ✅ Okno egui zastąpiło terminal; miks zapisuje się w sesji 2 s po ostatniej zmianie
      i przy zamknięciu; zamknięcie w trakcie nagrywania najpierw kończy podejście.
-4. Miksy odsłuchowe do muzyków, przyciszenia, suwaki „miks”/„ja” w mostku.
+4. Miksy odsłuchowe do muzyków, przyciszenia, suwaki „miks”/„ja” w mostku. Decyzje: miks
+   odsłuchowy muzyka to od razu miks główny bez jego ścieżek, a realizator koryguje
+   wysyłki tylko tam, gdzie trzeba; muzyk steruje odsłuchem w oknie lanbridge (egui,
+   `--no-gui` bez ekranu); nagrania z sieci wyrównane po `heard`.
+   - 4a. Odsyłanie miksu: `engine` liczy do 8 miksów odsłuchowych (wysyłki po suwaku
+     i panoramie, wyciszenie działa, solo nie; limiter na każdym), recorder odsyła miks na
+     adres, z którego węzeł nadaje (`netaudio::Peer`), i wyrównuje nagranie po `heard`.
+     ✅ Pętla lokalna (szum ograniczony pasmem przez lanbridge i z powrotem): nagranie
+     węzła pokrywa się z nagraniem źródła z dokładnością ±15 próbek (0,3 ms) przy kwancie
+     256-1024; resztę daje wahanie bufora odbioru w trakcie podejścia. Bez `heard` byłoby
+     to całe opóźnienie w obie strony (kilka tysięcy próbek).
+   - 4b. Sterowanie (protokół v3): węzeł przedstawia się nazwą i wysyła przyciszenia,
+     recorder - nazwy ścieżek i które są węzła.
+   - 4c. Okno lanbridge (suwaki „miks” i „ja”, przyciszenia ścieżek), widok „odsłuch:
+     muzyk” w konsoli recordera, ustawienia miksów odsłuchowych w sesji.
 5. Biblioteka efektów (od razu dostępna w looperze).
 6. Integracja z looperem (tempo i transport z recordera, pętle na osobnych ścieżkach).
 7. Magnetofon w pełni: bezstratne uzupełnianie nagrań (NACK), odtwarzanie i dogrywanie,

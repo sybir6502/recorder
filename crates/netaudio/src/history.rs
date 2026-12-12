@@ -84,6 +84,7 @@ mod tests {
             Some(Playout {
                 pos: 1000.0,
                 ratio: 1.5,
+                heard: None,
             }),
         );
         h.record(
@@ -91,6 +92,7 @@ mod tests {
             Some(Playout {
                 pos: 1096.0,
                 ratio: 1.0,
+                heard: None,
             }),
         );
         assert_eq!(h.remote_at(10), None);
@@ -110,6 +112,7 @@ mod tests {
                 Some(Playout {
                     pos: b as f64 * 64.0,
                     ratio: 1.0,
+                    heard: None,
                 }),
             );
         }

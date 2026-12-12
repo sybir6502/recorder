@@ -3,8 +3,8 @@
 //! packets (fed to a [`crate::Receiver`]).
 
 use std::io::ErrorKind;
-use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
@@ -43,6 +43,38 @@ pub fn set_low_latency(socket: &UdpSocket) {
     let _ = s.set_recv_buffer_size(1 << 20);
 }
 
+/// The address of the other end of a connection, learned from its packets: a receiver
+/// that follows a stream notes where it comes from ([`RecvWorker::with_peer`]), and a
+/// sender can answer there ([`SendWorker::to_peer`]). Lock-free; IPv4 only.
+#[derive(Debug, Default)]
+pub struct Peer(AtomicU64);
+
+const PEER_SET: u64 = 1 << 48;
+
+impl Peer {
+    /// The last address noted, if any.
+    pub fn get(&self) -> Option<SocketAddr> {
+        let v = self.0.load(Relaxed);
+        (v & PEER_SET != 0).then(|| {
+            let ip = Ipv4Addr::from(((v >> 16) & 0xFFFF_FFFF) as u32);
+            SocketAddr::V4(SocketAddrV4::new(ip, v as u16))
+        })
+    }
+
+    /// Notes an address (IPv6 addresses are ignored).
+    pub fn set(&self, addr: SocketAddr) {
+        if let SocketAddr::V4(a) = addr {
+            let v = PEER_SET | (u32::from(*a.ip()) as u64) << 16 | a.port() as u64;
+            self.0.store(v, Relaxed);
+        }
+    }
+
+    /// Forgets the address.
+    pub fn clear(&self) {
+        self.0.store(0, Relaxed);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SenderConfig {
     pub stream: u32,
@@ -51,6 +83,7 @@ pub struct SenderConfig {
     pub format: SampleFormat,
     /// Largest block the audio thread will push (JACK's maximum buffer size).
     pub max_block_frames: usize,
+    /// Where packets go (unless the worker follows a [`Peer`]).
     pub dest: SocketAddr,
     /// Send a ping this often to measure the round trip (`None` = never).
     pub ping_every: Option<Duration>,
@@ -114,6 +147,7 @@ pub struct SendWorker {
     meta: rtrb::Consumer<BlockMeta>,
     worker: Arc<OnceLock<Thread>>,
     stats: Arc<Stats>,
+    peer: Option<Arc<Peer>>,
     seq: u32,
     block: Vec<f32>,
     packet: Vec<f32>,
@@ -141,6 +175,7 @@ pub fn sender(cfg: SenderConfig, socket: UdpSocket, stats: Arc<Stats>) -> (SendQ
             meta: mc,
             worker,
             stats,
+            peer: None,
             seq: 0,
             block: Vec::new(),
             packet: Vec::new(),
@@ -184,6 +219,21 @@ impl SendWorker {
         spawn_realtime("netaudio-send", priority, move || self.run(&stop))
     }
 
+    /// Sends to the address `peer` holds instead of `SenderConfig::dest`; while it holds
+    /// none, blocks are dropped. Use it to answer whoever sends to a [`RecvWorker`] that
+    /// notes its peer.
+    pub fn to_peer(mut self, peer: Arc<Peer>) -> Self {
+        self.peer = Some(peer);
+        self
+    }
+
+    fn dest(&self) -> Option<SocketAddr> {
+        match &self.peer {
+            Some(p) => p.get(),
+            None => Some(self.cfg.dest),
+        }
+    }
+
     pub fn run(mut self, stop: &AtomicBool) {
         let _ = self.worker.set(thread::current());
         let mut last_ping = Instant::now() - Duration::from_secs(3600);
@@ -200,7 +250,9 @@ impl SendWorker {
                 last_ping = Instant::now();
                 ping_seq = ping_seq.wrapping_add(1);
                 let n = packet::encode_ping(self.cfg.stream, ping_seq, now_ns(), &mut self.buf);
-                let _ = self.socket.send_to(&self.buf[..n], self.cfg.dest);
+                if let Some(dest) = self.dest() {
+                    let _ = self.socket.send_to(&self.buf[..n], dest);
+                }
             }
             if !busy {
                 thread::park_timeout(Duration::from_millis(5));
@@ -221,6 +273,9 @@ impl SendWorker {
         } else {
             return;
         }
+        let Some(dest) = self.dest() else {
+            return;
+        };
         let max = self.cfg.format.max_samples();
         // As many channels per packet as fit with the whole block; if even one channel
         // does not fit, split the block in time too.
@@ -261,7 +316,7 @@ impl SendWorker {
                 };
                 self.seq = self.seq.wrapping_add(1);
                 if let Some(len) = packet::encode_audio(&h, &self.packet, &mut self.buf) {
-                    match self.socket.send_to(&self.buf[..len], self.cfg.dest) {
+                    match self.socket.send_to(&self.buf[..len], dest) {
                         Ok(_) => Stats::add(&self.stats.sent_packets, 1),
                         Err(_) => Stats::add(&self.stats.send_errors, 1),
                     }
@@ -282,6 +337,7 @@ pub struct RecvWorker {
     own_stream: Option<u32>,
     /// Silence after which another stream may take over.
     takeover: Duration,
+    peer: Option<Arc<Peer>>,
 }
 
 pub fn receiver_link(
@@ -298,11 +354,18 @@ pub fn receiver_link(
             stats,
             own_stream,
             takeover: Duration::from_secs(1),
+            peer: None,
         },
     )
 }
 
 impl RecvWorker {
+    /// Notes in `peer` the address the followed stream comes from.
+    pub fn with_peer(mut self, peer: Arc<Peer>) -> Self {
+        self.peer = Some(peer);
+        self
+    }
+
     pub fn spawn(self, stop: Arc<AtomicBool>) -> std::io::Result<JoinHandle<()>> {
         thread::Builder::new()
             .name("netaudio-recv".into())
@@ -353,6 +416,9 @@ impl RecvWorker {
                         _ => current = Some((h.stream, h.seq.wrapping_add(1), now)),
                     }
                     chunk.arrival_ns = now_ns();
+                    if let Some(p) = &self.peer {
+                        p.set(from);
+                    }
                     self.stats.rate.store(h.rate as u64, Relaxed);
                     Stats::add(&self.stats.packets, 1);
                     Stats::add(&self.stats.bytes, len as u64);

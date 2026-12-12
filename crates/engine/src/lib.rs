@@ -23,7 +23,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 pub use dsp;
 pub use engine::Engine;
-pub use mix::{FADER_MAX_DB, FADER_MIN_DB, Master, Strip, TRIM_MAX_DB, fader_gain};
+pub use mix::{
+    FADER_MAX_DB, FADER_MIN_DB, MAX_SEND, MONITORS, Master, Strip, TRIM_MAX_DB, fader_gain,
+};
 pub use writer::{Writer, take_dir, track_file};
 
 /// Number of tracks.
@@ -57,6 +59,11 @@ pub enum Command {
     },
     /// Mixer settings of the master bus.
     Master(Master),
+    /// Linear gains (0 to [`MAX_SEND`]) of every track in monitor mix `monitor`.
+    Sends {
+        monitor: usize,
+        gains: [f32; TRACKS],
+    },
 }
 
 #[derive(Clone, Debug)]

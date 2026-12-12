@@ -93,4 +93,8 @@ Każde podejście trafia do `take-NNN/track-NN.wav` (WAV float32, jeden plik na 
 gotowe do otwarcia w DAW). Nagrania są „suche” (przed miksem) i wyrównane czasowo
 (opóźnienie wejścia jest odejmowane). Miks zapisuje się w sesji sam.
 Wyjścia `out_L`/`out_R` niosą miks i są podłączone do karty.
+Każdy muzyk dostaje z powrotem swój miks odsłuchowy: miks główny bez własnych ścieżek
+(siebie słyszy lokalnie). Przychodzi sam na wyjścia jego `lanbridge`, nic nie trzeba
+ustawiać. Jego nagranie ląduje tam, gdzie grał względem tego, co słyszał, bez względu na
+opóźnienie sieci.
 Opcje: `--name`, `--no-connect`.

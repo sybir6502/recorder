@@ -64,6 +64,22 @@ Ping: `sent` (u64, nanosekundy zegara monotonicznego pytającego). Pong odsyła 
 `seq` i `sent`. Służy do pomiaru czasu przejścia (RTT); synchronizacji nie potrzebuje, bo tę zapewniają
 znaczniki czasu w strumieniu.
 
+## Miks odsłuchowy
+
+Recorder odsyła każdemu węzłowi jego miks (stereo, f32) z tego samego portu, na który
+węzeł nadaje, na adres i port, z którego przychodzą pakiety węzła. Węzeł nie konfiguruje
+nic więcej: jego odbiornik słucha na gnieździe, z którego nadaje. Znaczniki czasu miksu to
+zegar recordera `T` (licznik ramek JACK rozszerzony do 64 bitów); pole `heard` w miksie jest
+nieznane.
+
+Węzeł wpisuje w swoje pakiety `heard` = `T` ramki miksu, którą odtwarzał `L` próbek przed
+nagraniem danej ramki wejścia (`L` = opóźnienie wejście+wyjście węzła). Recorder w chwili
+`T₀` odtwarza ze strumienia węzła ramkę o znanym `heard` = `H`; materiał ramki miksu `H`
+pochodzi z osi czasu `H − D` (`D` = opóźnienie limitera miksu). Nagranie ścieżek węzła
+dostaje więc opóźnienie `T₀ − H + D` i ląduje tam, gdzie muzyk grał względem tego, co
+słyszał. Gdy `heard` jest nieznane albo większe niż 2 s, strumień jest nagrywany jak
+wejście na żywo.
+
 ## Odbiornik
 
 - **Bufor**: pierścień ramek indeksowany zegarem nadawcy. Pakiety mogą przyjść w dowolnej
@@ -102,6 +118,9 @@ znaczniki czasu w strumieniu.
   ukrytych są spóźnione. Każde miejsce pierścienia pamięta numer swojej ramki, więc nieaktualne
   dane nigdy nie są odtwarzane, a historia przed luką zostaje do ukrywania.
   Duży skok znaczników czasu albo długie zagłodzenie bufora = ponowna synchronizacja.
+- **`heard` odtwarzania**: odbiornik pamięta `heard` najnowszego pakietu, który je ma, i
+  przenosi je na pozycję odtwarzania (`Playout::heard`): oba zegary biegną ramka na ramkę
+  (z dokładnością do ppm), a odległość to kilka milisekund.
 - **Historia odtwarzania**: dla każdego bloku wyjścia zapisuje, którą pozycję zegara nadawcy
   wtedy odtwarzano. Węzeł liczy z niej `heard` dla swojego wejścia:
   `heard(t) = odtwarzane(t − L)`, gdzie `L` to opóźnienie wejście+wyjście węzła.
