@@ -1,9 +1,9 @@
 //! recorder: multitrack recorder for a band on a LAN. Records local JACK inputs and
-//! network streams (lanbridge, looper) into a session directory; operated from the
-//! terminal.
+//! network streams (lanbridge, looper) into a session directory and mixes them; operated
+//! from its window.
 
+mod gui;
 mod session;
-mod ui;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
@@ -210,8 +210,7 @@ fn main() -> Result<()> {
             .and_then(|p| p.get_latency_range(jack::LatencyType::Capture).ok())
             .map_or(0, |(_, max)| max)
     };
-    let view = ui::View {
-        dir: args.session.clone(),
+    let view = gui::View {
         sample_rate,
         created,
         labels: {
@@ -222,7 +221,7 @@ fn main() -> Result<()> {
         connections,
         rt_error,
     };
-    let result = ui::run(&view, &mut control, &mut session, &args.session, &|i| {
+    let result = gui::run(&view, &mut control, &mut session, &args.session, &|i| {
         latency(i)
     });
 

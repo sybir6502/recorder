@@ -4,8 +4,9 @@ Wielościeżkowy magnetofon i mikser dla zespołu grającego w sieci LAN - Rust,
 PipeWire/JACK. Muzycy (looper albo dowolny program przez `lanbridge`) wysyłają dźwięk do
 recordera; realizator nagrywa 16 ścieżek, miksuje i odsyła każdemu jego miks odsłuchowy.
 
-Status: **etap 2** - protokół audio (`crates/netaudio`), mostek JACK ↔ sieć
-(`crates/lanbridge`), silnik nagrywania (`crates/engine`) i aplikacja `recorder`. Założenia i plan: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
+Status: **etap 3** - protokół audio (`crates/netaudio`), mostek JACK ↔ sieć
+(`crates/lanbridge`), DSP (`crates/dsp`), silnik nagrywania i miksera (`crates/engine`)
+i aplikacja `recorder` z oknem. Założenia i plan: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
 protokół: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## Wymagania
@@ -57,7 +58,7 @@ protokołu (pakiety innej wersji są odrzucane).
 
 ## recorder
 
-Nagrywa do 16 ścieżek z wejść karty i z sieci (od `lanbridge` albo loopera):
+Nagrywa i miksuje do 16 ścieżek z wejść karty i z sieci (od `lanbridge` albo loopera):
 
 ```bash
 pw-jack target/release/recorder ~/Nagrania/proba
@@ -67,10 +68,29 @@ Katalog sesji powstaje sam, razem z plikiem `session.json`. Domyślnie ścieżki
 pierwsze wejścia karty, a ścieżki 3-10 to strumienie stereo z sieci: port 9501 → ścieżki 3-4,
 9502 → 5-6, 9503 → 7-8, 9504 → 9-10. Muzyk wysyła więc na `adres-recordera:9501` itd.,
 np. `lanbridge --send 192.168.1.20:9502 --inputs 2`. Przypisanie zmienisz w `session.json`.
-Wyjścia `out_L`/`out_R` niosą odsłuch (suma ścieżek) i są podłączone do karty.
 
-Klawisze: ↑↓ wybór ścieżki, `a` albo Enter uzbraja, `1`-`9`, `0` uzbraja ścieżki 1-10,
-`r` albo spacja nagrywa i zatrzymuje, `q` kończy (najpierw zatrzymuje nagrywanie).
+Okno:
+
+- **Na górze**: przycisk nagrywania (albo spacja), czas, stan wejść sieciowych i ostrzeżenia.
+- **Konsola**: pasek na ścieżkę:
+  - przycisk ● uzbraja ścieżkę do nagrywania;
+  - pasek pod nim to poziom nagrywanego sygnału z lampką przesterowania;
+  - wzmocnienie wejściowe i odwrócenie fazy (Ø);
+  - EQ otwiera korektor ścieżki;
+  - panorama, M (wycisz), S (solo);
+  - suwak ze wskaźnikiem po suwaku.
+
+  Dwuklik zeruje suwak i panoramę. Master ma swój korektor, suwak i limiter, który
+  nie przepuszcza nic ponad −1 dBFS.
+- **Na dole**: korektor wybranego paska:
+  - wykres charakterystyki z uchwytami pasm 1-4: przeciąganie zmienia częstotliwość
+    i wzmocnienie, kółko myszy szerokość, a dwuklik zeruje pasmo;
+  - uchwyty HP i LP filtrów obcinających;
+  - 10 pasm graficznych;
+  - pola liczbowe pasm.
+
 Każde podejście trafia do `take-NNN/track-NN.wav` (WAV float32, jeden plik na ścieżkę,
-gotowe do otwarcia w DAW). Nagranie jest wyrównane czasowo: opóźnienie wejścia jest
-odejmowane. Opcje: `--name`, `--no-connect`.
+gotowe do otwarcia w DAW). Nagrania są „suche” (przed miksem) i wyrównane czasowo
+(opóźnienie wejścia jest odejmowane). Miks zapisuje się w sesji sam.
+Wyjścia `out_L`/`out_R` niosą miks i są podłączone do karty.
+Opcje: `--name`, `--no-connect`.

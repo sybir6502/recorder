@@ -1,0 +1,1085 @@
+//! Window: transport and status at the top, the console (16 channel strips and the master)
+//! in the middle and the equaliser of the selected strip at the bottom.
+
+use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use engine::dsp::eq::{
+    GRAPHIC_BANDS, GRAPHIC_FREQS, GRAPHIC_MAX_DB, MAX_FREQ, MAX_Q, MIN_FREQ, MIN_Q, PARAM_MAX_DB,
+};
+use engine::dsp::{EqSettings, Shape, gain_to_db};
+use engine::{Command, Control, FADER_MAX_DB, FADER_MIN_DB, Strip, TRACKS, TRIM_MAX_DB};
+
+use crate::NetView;
+use crate::session::{Session, Take};
+
+/// What the window shows besides the session and the engine status.
+pub struct View {
+    pub sample_rate: u32,
+    pub created: bool,
+    /// Source of each track, if any.
+    pub labels: [Option<String>; TRACKS],
+    pub nets: Vec<NetView>,
+    pub connections: Vec<String>,
+    pub rt_error: Option<String>,
+}
+
+const STRIP_W: f32 = 66.0;
+const METER_W: f32 = 7.0;
+/// Meter range, dBFS.
+const METER_FLOOR: f32 = -60.0;
+const METER_TOP: f32 = 6.0;
+/// Meters fall this many dB per second.
+const METER_FALL: f32 = 30.0;
+/// Input level counted as clipping, and how long its light stays on.
+const CLIP: f32 = 0.99;
+const CLIP_HOLD: Duration = Duration::from_secs(2);
+/// Mixer changes are saved this long after the last one.
+const SAVE_AFTER: Duration = Duration::from_secs(2);
+/// EQ curve range, dB.
+const CURVE_DB: f32 = 18.0;
+
+const RED: Color32 = Color32::from_rgb(220, 50, 50);
+const DARK_RED: Color32 = Color32::from_rgb(110, 30, 30);
+const YELLOW: Color32 = Color32::from_rgb(230, 190, 40);
+const GREEN: Color32 = Color32::from_rgb(70, 190, 90);
+const ORANGE: Color32 = Color32::from_rgb(240, 140, 40);
+const BLUE: Color32 = Color32::from_rgb(90, 160, 240);
+const BAND_COLORS: [Color32; 4] = [
+    Color32::from_rgb(240, 120, 120),
+    Color32::from_rgb(240, 200, 90),
+    Color32::from_rgb(110, 210, 130),
+    Color32::from_rgb(120, 170, 250),
+];
+
+/// A take asked for or being recorded.
+struct Pending {
+    number: u32,
+    tracks: Vec<usize>,
+    asked: Instant,
+    /// The engine confirmed the start.
+    started: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selected {
+    Track(usize),
+    Master,
+}
+
+/// A meter level that falls slowly.
+#[derive(Clone, Copy)]
+struct Meter {
+    db: f32,
+}
+
+impl Default for Meter {
+    fn default() -> Self {
+        Meter {
+            db: f32::NEG_INFINITY,
+        }
+    }
+}
+
+impl Meter {
+    fn update(&mut self, peak: f32, dt: f32) {
+        let db = if peak > 0.0 {
+            gain_to_db(peak)
+        } else {
+            f32::NEG_INFINITY
+        };
+        self.db = db.max(self.db.max(METER_FLOOR) - METER_FALL * dt);
+    }
+}
+
+struct Gui<'a> {
+    view: &'a View,
+    control: &'a mut Control,
+    session: &'a mut Session,
+    dir: &'a Path,
+    latency: &'a dyn Fn(usize) -> u32,
+    armed: [bool; TRACKS],
+    input: [Meter; TRACKS],
+    post: [Meter; TRACKS],
+    clip: [Option<Instant>; TRACKS],
+    master: [Meter; 2],
+    reduction: f32,
+    take: Option<Pending>,
+    message: String,
+    selected: Selected,
+    /// Unsaved mixer changes, since.
+    dirty: Option<Instant>,
+    last_latency: Instant,
+    last_frame: Instant,
+    quitting: bool,
+}
+
+/// Runs the window until it is closed. `latency(i)` is the capture latency of local input
+/// `i`. The session is saved when the window closes.
+pub fn run(
+    view: &View,
+    control: &mut Control,
+    session: &mut Session,
+    dir: &Path,
+    latency: &dyn Fn(usize) -> u32,
+) -> Result<()> {
+    let title = format!(
+        "recorder - {}",
+        dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy()
+    );
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_app_id("recorder")
+            .with_inner_size([1400.0, 900.0])
+            .with_min_inner_size([900.0, 640.0]),
+        ..Default::default()
+    };
+    let before = session.clone();
+    let message = if view.created {
+        format!(
+            "Nowa sesja: przypisanie wejść w {}",
+            dir.join(crate::session::FILE).display()
+        )
+    } else {
+        String::new()
+    };
+    let result = eframe::run_native(
+        "recorder",
+        options,
+        Box::new(|cc| {
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            Ok(Box::new(Gui {
+                view,
+                control,
+                session: &mut *session,
+                dir,
+                latency,
+                armed: [false; TRACKS],
+                input: [Meter::default(); TRACKS],
+                post: [Meter::default(); TRACKS],
+                clip: [None; TRACKS],
+                master: [Meter::default(); 2],
+                reduction: 0.0,
+                take: None,
+                message,
+                selected: Selected::Track(0),
+                dirty: None,
+                last_latency: Instant::now() - Duration::from_secs(10),
+                last_frame: Instant::now(),
+                quitting: false,
+            }))
+        }),
+    )
+    .map_err(|e| anyhow!("nie udało się otworzyć okna: {e}"));
+    if *session != before {
+        session.save(dir)?;
+    }
+    result
+}
+
+impl Gui<'_> {
+    fn recording(&self) -> bool {
+        self.control.status.recording.load(Relaxed)
+    }
+
+    /// Engine status: latencies, the take's progress, meters.
+    fn poll(&mut self) {
+        if self.last_latency.elapsed() >= Duration::from_secs(1) {
+            self.last_latency = Instant::now();
+            for i in 0..self.session.local.len() {
+                self.control.send(Command::Latency {
+                    input: i,
+                    frames: (self.latency)(i),
+                });
+            }
+        }
+        let recording = self.recording();
+        let status = &self.control.status;
+        if let Some(t) = self.take.as_mut()
+            && recording
+            && status.take.load(Relaxed) == t.number
+        {
+            t.started = true;
+        }
+        match &self.take {
+            Some(t) if t.started && !recording => {
+                // The take ended: remember it in the session.
+                let seconds = status.position.load(Relaxed) as f64 / self.view.sample_rate as f64;
+                let number = t.number;
+                self.session.takes.push(Take {
+                    number,
+                    seconds,
+                    tracks: t.tracks.clone(),
+                });
+                self.take = None;
+                self.message = match self.session.save(self.dir) {
+                    Ok(()) => {
+                        self.dirty = None;
+                        format!("Podejście {number} zapisane ({seconds:.1} s)")
+                    }
+                    Err(e) => format!("Błąd zapisu sesji: {e}"),
+                };
+            }
+            // The engine did not start it (the last take was still finishing).
+            Some(t) if !t.started && t.asked.elapsed() > Duration::from_millis(500) => {
+                self.take = None;
+                self.message = "Nagrywanie nie ruszyło - spróbuj jeszcze raz".into();
+            }
+            _ => {}
+        }
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().min(0.5);
+        self.last_frame = now;
+        for k in 0..TRACKS {
+            let peak = status.take_peak(k);
+            if peak >= CLIP {
+                self.clip[k] = Some(now);
+            }
+            self.input[k].update(peak, dt);
+            self.post[k].update(status.take_post_peak(k), dt);
+        }
+        for (c, m) in self.master.iter_mut().enumerate() {
+            m.update(status.take_master_peak(c), dt);
+        }
+        let red = status.take_reduction_db();
+        self.reduction = red.max(self.reduction - METER_FALL * dt);
+        if let Some(t) = self.dirty
+            && t.elapsed() >= SAVE_AFTER
+        {
+            self.dirty = None;
+            if let Err(e) = self.session.save(self.dir) {
+                self.message = format!("Błąd zapisu sesji: {e}");
+            }
+        }
+    }
+
+    fn toggle_record(&mut self) {
+        if self.recording() || self.take.is_some() {
+            self.control.send(Command::Stop);
+        } else if self.armed.iter().any(|&a| a) {
+            self.control.send(Command::Record);
+            let number = self.control.status.take.load(Relaxed) + 1;
+            let tracks = (0..TRACKS)
+                .filter(|&k| self.armed[k])
+                .map(|k| k + 1)
+                .collect();
+            self.take = Some(Pending {
+                number,
+                tracks,
+                asked: Instant::now(),
+                started: false,
+            });
+            self.message.clear();
+        } else {
+            self.message = "Najpierw uzbrój ścieżkę (przycisk ● nad paskiem)".into();
+        }
+    }
+
+    fn toggle_arm(&mut self, track: usize) {
+        if self.take.is_some() {
+            self.message = "Uzbrajanie zmienia się po zatrzymaniu nagrywania".into();
+            return;
+        }
+        self.armed[track] = !self.armed[track];
+        self.control.send(Command::Arm {
+            track,
+            armed: self.armed[track],
+        });
+    }
+
+    fn set_strip(&mut self, track: usize, strip: Strip) {
+        if self.session.mix[track] != strip {
+            self.session.mix[track] = strip;
+            self.control.send(Command::Strip { track, strip });
+            self.dirty.get_or_insert_with(Instant::now);
+        }
+    }
+
+    fn set_master(&mut self, master: engine::Master) {
+        if self.session.master != master {
+            self.session.master = master;
+            self.control.send(Command::Master(master));
+            self.dirty.get_or_insert_with(Instant::now);
+        }
+    }
+
+    fn transport(&mut self, ui: &mut egui::Ui) {
+        let recording = self.recording();
+        let status = self.control.status.clone();
+        ui.horizontal(|ui| {
+            let (text, fill, icon) = if recording {
+                ("Stop", RED, Icon::Square)
+            } else if self.take.is_some() {
+                ("…", DARK_RED, Icon::None)
+            } else {
+                ("Nagrywaj", DARK_RED, Icon::Circle)
+            };
+            let button =
+                egui::Button::new(RichText::new(format!("    {text}")).size(20.0).strong())
+                    .fill(fill)
+                    .min_size(Vec2::new(150.0, 40.0));
+            let r = ui.add(button).on_hover_text("Spacja: nagrywanie / stop");
+            let at = Pos2::new(r.rect.left() + 24.0, r.rect.center().y);
+            paint_icon(ui, icon, at, 8.0, Color32::WHITE);
+            if r.clicked() {
+                self.toggle_record();
+            }
+            ui.add_space(12.0);
+            let secs = if recording {
+                status.position.load(Relaxed) as f64 / self.view.sample_rate as f64
+            } else {
+                0.0
+            };
+            let time = format!("{:02}:{:04.1}", (secs / 60.0) as u32, secs % 60.0);
+            ui.label(
+                RichText::new(time)
+                    .size(28.0)
+                    .monospace()
+                    .color(if recording { RED } else { Color32::GRAY }),
+            );
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                if recording {
+                    ui.label(
+                        RichText::new(format!("podejście {}", status.take.load(Relaxed)))
+                            .color(RED)
+                            .strong(),
+                    );
+                } else {
+                    ui.label(format!("podejść: {}", self.session.takes.len()));
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{}  ·  {} Hz",
+                        self.dir.display(),
+                        self.view.sample_rate
+                    ))
+                    .small()
+                    .weak(),
+                );
+            });
+            ui.add_space(16.0);
+            ui.vertical(|ui| {
+                let dropped = status.dropped.load(Relaxed);
+                let errors = status.write_errors.load(Relaxed);
+                if dropped + errors > 0 {
+                    ui.colored_label(
+                        RED,
+                        format!("Dysk nie nadąża: utracone ramki {dropped}, błędy zapisu {errors}"),
+                    );
+                }
+                if let Some(e) = &self.view.rt_error {
+                    ui.colored_label(ORANGE, "Wątki sieciowe bez priorytetu czasu rzeczywistego")
+                        .on_hover_text(format!(
+                            "{e}\nNaprawa: sudo usermod -aG pipewire $USER, potem wyloguj się \
+                             i zaloguj ponownie."
+                        ));
+                }
+                for c in self.view.connections.iter().filter(|c| c.starts_with('!')) {
+                    ui.colored_label(ORANGE, c);
+                }
+                if !self.message.is_empty() {
+                    ui.label(&self.message);
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            for n in &self.view.nets {
+                net_status(ui, n, self.view.sample_rate);
+                ui.add_space(14.0);
+            }
+        });
+    }
+
+    fn console(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::horizontal()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    for k in 0..TRACKS {
+                        self.strip(ui, k);
+                        ui.separator();
+                    }
+                });
+            });
+    }
+
+    fn strip(&mut self, ui: &mut egui::Ui, k: usize) {
+        let label = self.view.labels[k].clone();
+        let mut s = self.session.mix[k];
+        let selected = self.selected == Selected::Track(k);
+        let height = ui.available_height();
+        ui.allocate_ui_with_layout(
+            Vec2::new(STRIP_W, height),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                ui.set_width(STRIP_W);
+                ui.add_enabled_ui(label.is_some(), |ui| {
+                    ui.label(RichText::new(format!("{}", k + 1)).size(18.0).strong());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(label.as_deref().unwrap_or("brak źródła")).small(),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(
+                        label
+                            .as_deref()
+                            .unwrap_or("Ścieżka bez źródła (session.json)"),
+                    );
+                    let armed = self.armed[k];
+                    let arm = egui::Button::new("")
+                        .fill(if armed {
+                            RED
+                        } else {
+                            ui.visuals().widgets.inactive.bg_fill
+                        })
+                        .min_size(Vec2::new(STRIP_W - 8.0, 24.0));
+                    let r = ui.add(arm).on_hover_text("Uzbrój do nagrywania");
+                    let color = if !ui.is_enabled() {
+                        Color32::from_gray(70)
+                    } else if armed {
+                        Color32::WHITE
+                    } else {
+                        RED
+                    };
+                    paint_icon(ui, Icon::Circle, r.rect.center(), 6.0, color);
+                    if r.clicked() {
+                        self.toggle_arm(k);
+                    }
+                    let clip = self.clip[k].is_some_and(|t| t.elapsed() < CLIP_HOLD);
+                    input_meter(ui, self.input[k].db, clip);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.add(
+                            egui::DragValue::new(&mut s.trim_db)
+                                .range(-TRIM_MAX_DB..=TRIM_MAX_DB)
+                                .speed(0.1)
+                                .max_decimals(1)
+                                .suffix(" dB"),
+                        )
+                        .on_hover_text("Wzmocnienie wejściowe (przed korektorem)");
+                        ui.toggle_value(&mut s.invert, "Ø")
+                            .on_hover_text("Odwrócenie fazy");
+                    });
+                    let eq_text = if s.eq.enabled && !s.eq.is_flat() {
+                        RichText::new("EQ").color(BLUE).strong()
+                    } else {
+                        RichText::new("EQ")
+                    };
+                    if ui
+                        .add_sized(
+                            [STRIP_W - 8.0, 22.0],
+                            egui::Button::selectable(selected, eq_text),
+                        )
+                        .on_hover_text("Pokaż korektor tej ścieżki")
+                        .clicked()
+                    {
+                        self.selected = Selected::Track(k);
+                    }
+                    pan_control(ui, &mut s.pan);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let m = egui::Button::new(RichText::new("M").strong())
+                            .selected(s.mute)
+                            .fill(if s.mute {
+                                ORANGE
+                            } else {
+                                ui.visuals().widgets.inactive.bg_fill
+                            })
+                            .min_size(Vec2::new(32.0, 22.0));
+                        if ui.add(m).on_hover_text("Wycisz").clicked() {
+                            s.mute = !s.mute;
+                        }
+                        let so = egui::Button::new(RichText::new("S").strong())
+                            .selected(s.solo)
+                            .fill(if s.solo {
+                                GREEN
+                            } else {
+                                ui.visuals().widgets.inactive.bg_fill
+                            })
+                            .min_size(Vec2::new(32.0, 22.0));
+                        if ui.add(so).on_hover_text("Solo").clicked() {
+                            s.solo = !s.solo;
+                        }
+                    });
+                    fader(ui, &mut s.fader_db, &[self.post[k].db]);
+                });
+            },
+        );
+        self.set_strip(k, s);
+    }
+
+    fn master_strip(&mut self, ui: &mut egui::Ui) {
+        let mut m = self.session.master;
+        let selected = self.selected == Selected::Master;
+        let height = ui.available_height();
+        ui.allocate_ui_with_layout(
+            Vec2::new(STRIP_W + 10.0, height),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                ui.set_width(STRIP_W + 10.0);
+                ui.label(RichText::new("Master").size(18.0).strong());
+                ui.label(RichText::new("wyjścia out_L/R").small());
+                ui.add_space(30.0);
+                let red = self.reduction;
+                let text = if red > 0.1 {
+                    RichText::new(format!("limiter −{red:.1} dB")).color(ORANGE)
+                } else {
+                    RichText::new("limiter").weak()
+                };
+                ui.label(text)
+                    .on_hover_text("Limiter chroni wyjścia: nic nie przekracza −1 dBFS");
+                ui.add_space(30.0);
+                let eq_text = if m.eq.enabled && !m.eq.is_flat() {
+                    RichText::new("EQ").color(BLUE).strong()
+                } else {
+                    RichText::new("EQ")
+                };
+                if ui
+                    .add_sized(
+                        [STRIP_W - 8.0, 22.0],
+                        egui::Button::selectable(selected, eq_text),
+                    )
+                    .on_hover_text("Pokaż korektor sumy")
+                    .clicked()
+                {
+                    self.selected = Selected::Master;
+                }
+                ui.add_space(58.0);
+                fader(ui, &mut m.fader_db, &[self.master[0].db, self.master[1].db]);
+            },
+        );
+        self.set_master(m);
+    }
+
+    fn eq_panel(&mut self, ui: &mut egui::Ui) {
+        let (title, mut eq) = match self.selected {
+            Selected::Track(k) => (
+                format!(
+                    "Korektor - ścieżka {}{}",
+                    k + 1,
+                    self.view.labels[k]
+                        .as_deref()
+                        .map(|l| format!(" ({l})"))
+                        .unwrap_or_default()
+                ),
+                self.session.mix[k].eq,
+            ),
+            Selected::Master => ("Korektor - master".to_string(), self.session.master.eq),
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).strong());
+            ui.add_space(12.0);
+            ui.checkbox(&mut eq.enabled, "włączony");
+            if ui
+                .button("Wyzeruj")
+                .on_hover_text("Płaski korektor")
+                .clicked()
+            {
+                eq = EqSettings::default();
+            }
+        });
+        ui.add_space(4.0);
+        let sr = self.view.sample_rate;
+        ui.horizontal_top(|ui| {
+            let h = ui.available_height().max(160.0);
+            let w = (ui.available_width() * 0.42).max(320.0);
+            curve(ui, &mut eq, sr, Vec2::new(w, h));
+            ui.separator();
+            graphic(ui, &mut eq, h);
+            ui.separator();
+            ui.vertical(|ui| parametric(ui, &mut eq));
+        });
+        match self.selected {
+            Selected::Track(k) => {
+                let mut s = self.session.mix[k];
+                s.eq = eq;
+                self.set_strip(k, s);
+            }
+            Selected::Master => {
+                let mut m = self.session.master;
+                m.eq = eq;
+                self.set_master(m);
+            }
+        }
+    }
+}
+
+impl eframe::App for Gui<'_> {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll();
+
+        if !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Space)) {
+            self.toggle_record();
+        }
+        // Closing while recording stops the take first and closes once it is saved.
+        if ctx.input(|i| i.viewport().close_requested()) && self.take.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.control.send(Command::Stop);
+            self.quitting = true;
+            self.message = "Kończę nagrywanie przed zamknięciem…".into();
+        }
+        if self.quitting && self.take.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        egui::Panel::top("transport").show(ui, |ui| {
+            ui.add_space(6.0);
+            self.transport(ui);
+            ui.add_space(4.0);
+        });
+        egui::Panel::bottom("eq")
+            .resizable(true)
+            .default_size(300.0)
+            .min_size(220.0)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                self.eq_panel(ui);
+            });
+        egui::Panel::right("master")
+            .resizable(false)
+            .show(ui, |ui| self.master_strip(ui));
+        egui::CentralPanel::default().show(ui, |ui| self.console(ui));
+
+        ctx.request_repaint_after(Duration::from_millis(33));
+    }
+}
+
+/// Status of one network input: a light and the receive buffer.
+fn net_status(ui: &mut egui::Ui, n: &NetView, sample_rate: u32) {
+    let r = n.stats.snapshot();
+    let (color, text) = if r.stream == 0 {
+        (Color32::DARK_GRAY, format!(":{}  czekam", n.port))
+    } else {
+        let ms = |f: i64| f as f64 * 1000.0 / sample_rate as f64;
+        let color = if r.lost + r.concealed_frames > 0 {
+            ORANGE
+        } else {
+            GREEN
+        };
+        (
+            color,
+            format!(
+                ":{}  bufor {:.1} ms (cel {:.1})  zgubione {}  ukryte {}",
+                n.port,
+                ms(r.fill),
+                ms(r.target),
+                r.lost,
+                r.concealed_frames
+            ),
+        )
+    };
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+    paint_icon(ui, Icon::Circle, rect.center(), 4.0, color);
+    ui.label(RichText::new(text).small());
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    None,
+    Circle,
+    Square,
+}
+
+/// Draws a symbol (the default fonts have no ● or ■).
+fn paint_icon(ui: &egui::Ui, icon: Icon, at: Pos2, radius: f32, color: Color32) {
+    match icon {
+        Icon::None => {}
+        Icon::Circle => {
+            ui.painter().circle_filled(at, radius, color);
+        }
+        Icon::Square => {
+            ui.painter().rect_filled(
+                Rect::from_center_size(at, Vec2::splat(radius * 1.8)),
+                1.0,
+                color,
+            );
+        }
+    }
+}
+
+/// Fraction of a meter's height for a level.
+fn meter_pos(db: f32) -> f32 {
+    ((db - METER_FLOOR) / (METER_TOP - METER_FLOOR)).clamp(0.0, 1.0)
+}
+
+fn level_color(db: f32) -> Color32 {
+    if db > -1.0 {
+        RED
+    } else if db > -12.0 {
+        YELLOW
+    } else {
+        GREEN
+    }
+}
+
+/// Horizontal input meter with a clip light: what is being recorded.
+fn input_meter(ui: &mut egui::Ui, db: f32, clip: bool) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(STRIP_W - 8.0, 8.0), Sense::hover());
+    let p = ui.painter();
+    let bar = Rect::from_min_max(rect.min, Pos2::new(rect.right() - 10.0, rect.bottom()));
+    p.rect_filled(bar, 2.0, Color32::from_gray(30));
+    let x = bar.left() + bar.width() * meter_pos(db);
+    p.rect_filled(
+        Rect::from_min_max(bar.min, Pos2::new(x, bar.bottom())),
+        2.0,
+        level_color(db),
+    );
+    let light = Rect::from_min_max(Pos2::new(rect.right() - 7.0, rect.top()), rect.max);
+    p.rect_filled(light, 2.0, if clip { RED } else { Color32::from_gray(45) });
+    resp.on_hover_text(if db > METER_FLOOR {
+        format!("Wejście (nagrywane): {db:.1} dBFS")
+    } else {
+        "Wejście (nagrywane): cisza".into()
+    });
+}
+
+/// Pan slider; double click centres.
+fn pan_control(ui: &mut egui::Ui, pan: &mut f32) {
+    ui.spacing_mut().slider_width = STRIP_W - 8.0;
+    let r = ui
+        .add(egui::Slider::new(pan, -1.0..=1.0).show_value(false))
+        .on_hover_text("Panorama (dwuklik: środek)");
+    if r.double_clicked() {
+        *pan = 0.0;
+    }
+    let text = match (*pan * 100.0).round() as i32 {
+        0 => "C".to_string(),
+        p if p < 0 => format!("L{}", -p),
+        p => format!("R{p}"),
+    };
+    ui.label(RichText::new(text).small());
+}
+
+/// Vertical fader with its meters; double click sets 0 dB.
+fn fader(ui: &mut egui::Ui, db: &mut f32, meters: &[f32]) {
+    let text = if *db <= FADER_MIN_DB {
+        "−∞".to_string()
+    } else {
+        format!("{db:+.1}")
+    };
+    ui.label(RichText::new(text).monospace());
+    let h = (ui.available_height() - 8.0).max(80.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.spacing_mut().slider_width = h;
+        let r = ui
+            .add(
+                egui::Slider::new(db, FADER_MIN_DB..=FADER_MAX_DB)
+                    .vertical()
+                    .show_value(false),
+            )
+            .on_hover_text("Suwak (dwuklik: 0 dB)");
+        if r.double_clicked() {
+            *db = 0.0;
+        }
+        for &m in meters {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(METER_W, h), Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(rect, 2.0, Color32::from_gray(30));
+            let y = rect.bottom() - rect.height() * meter_pos(m);
+            p.rect_filled(
+                Rect::from_min_max(Pos2::new(rect.left(), y), rect.max),
+                2.0,
+                level_color(m),
+            );
+            let zero = rect.bottom() - rect.height() * meter_pos(0.0);
+            p.line_segment(
+                [Pos2::new(rect.left(), zero), Pos2::new(rect.right(), zero)],
+                Stroke::new(1.0, Color32::GRAY),
+            );
+        }
+    });
+}
+
+/// Frequency ↔ x on a logarithmic axis.
+fn freq_to_x(rect: Rect, f: f32) -> f32 {
+    let t = (f / MIN_FREQ).ln() / (MAX_FREQ / MIN_FREQ).ln();
+    rect.left() + t * rect.width()
+}
+
+fn x_to_freq(rect: Rect, x: f32) -> f32 {
+    let t = ((x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+    MIN_FREQ * (MAX_FREQ / MIN_FREQ).powf(t)
+}
+
+fn db_to_y(rect: Rect, db: f32) -> f32 {
+    rect.center().y - db / CURVE_DB * rect.height() / 2.0
+}
+
+fn y_to_db(rect: Rect, y: f32) -> f32 {
+    (rect.center().y - y) / (rect.height() / 2.0) * CURVE_DB
+}
+
+/// The response curve with draggable handles: bands 1-4 (drag: frequency and gain, wheel:
+/// width) and the high- and low-pass filters (drag: frequency).
+fn curve(ui: &mut egui::Ui, eq: &mut EqSettings, sample_rate: u32, size: Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 4.0, Color32::from_gray(22));
+    let grid = Stroke::new(1.0, Color32::from_gray(45));
+    let font = FontId::proportional(10.0);
+    for (f, name) in [
+        (50.0, "50"),
+        (100.0, "100"),
+        (200.0, "200"),
+        (500.0, "500"),
+        (1000.0, "1k"),
+        (2000.0, "2k"),
+        (5000.0, "5k"),
+        (10000.0, "10k"),
+    ] {
+        let x = freq_to_x(rect, f);
+        p.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            grid,
+        );
+        p.text(
+            Pos2::new(x + 2.0, rect.bottom() - 2.0),
+            Align2::LEFT_BOTTOM,
+            name,
+            font.clone(),
+            Color32::GRAY,
+        );
+    }
+    for db in [-12.0, -6.0, 0.0, 6.0, 12.0] {
+        let y = db_to_y(rect, db);
+        let stroke = if db == 0.0 {
+            Stroke::new(1.0, Color32::from_gray(80))
+        } else {
+            grid
+        };
+        p.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            stroke,
+        );
+        p.text(
+            Pos2::new(rect.left() + 2.0, y - 1.0),
+            Align2::LEFT_BOTTOM,
+            format!("{db:+}"),
+            font.clone(),
+            Color32::GRAY,
+        );
+    }
+    let points: Vec<Pos2> = (0..=240)
+        .map(|i| {
+            let x = rect.left() + rect.width() * i as f32 / 240.0;
+            let db = eq.response_db(sample_rate, x_to_freq(rect, x));
+            Pos2::new(x, db_to_y(rect, db.clamp(-CURVE_DB * 1.2, CURVE_DB * 1.2)))
+        })
+        .collect();
+    let color = if eq.enabled {
+        Color32::from_rgb(230, 230, 230)
+    } else {
+        Color32::from_gray(90)
+    };
+    p.line(points, Stroke::new(2.0, color));
+
+    // Handles of the cut filters, on the 0 dB line.
+    let cuts = [("HP", eq.high_pass), ("LP", eq.low_pass)];
+    for (i, (name, cut)) in cuts.into_iter().enumerate() {
+        let pos = Pos2::new(freq_to_x(rect, cut.freq), db_to_y(rect, 0.0));
+        let id = ui.make_persistent_id(("cut", i));
+        let r = ui.interact(
+            Rect::from_center_size(pos, Vec2::splat(18.0)),
+            id,
+            Sense::click_and_drag(),
+        );
+        let c = if cut.enabled {
+            Color32::WHITE
+        } else {
+            Color32::from_gray(90)
+        };
+        p.rect_stroke(
+            Rect::from_center_size(pos, Vec2::splat(12.0)),
+            2.0,
+            Stroke::new(1.5, c),
+            egui::StrokeKind::Middle,
+        );
+        p.text(
+            pos + Vec2::new(0.0, -10.0),
+            Align2::CENTER_BOTTOM,
+            name,
+            font.clone(),
+            c,
+        );
+        let target = if i == 0 {
+            &mut eq.high_pass
+        } else {
+            &mut eq.low_pass
+        };
+        if r.dragged() {
+            target.enabled = true;
+            target.freq = x_to_freq(rect, pos.x + r.drag_delta().x);
+        }
+        if r.double_clicked() {
+            target.enabled = !target.enabled;
+        }
+        r.on_hover_text(format!(
+            "{} {:.0} Hz (przeciągnij; dwuklik: włącz/wyłącz)",
+            if i == 0 {
+                "Górnoprzepustowy"
+            } else {
+                "Dolnoprzepustowy"
+            },
+            target.freq
+        ));
+    }
+
+    for (k, band) in eq.bands.iter_mut().enumerate() {
+        let pos = Pos2::new(freq_to_x(rect, band.freq), db_to_y(rect, band.gain_db));
+        let id = ui.make_persistent_id(("band", k));
+        let r = ui.interact(
+            Rect::from_center_size(pos, Vec2::splat(20.0)),
+            id,
+            Sense::click_and_drag(),
+        );
+        let c = if band.enabled {
+            BAND_COLORS[k]
+        } else {
+            Color32::from_gray(90)
+        };
+        p.circle_filled(pos, if r.hovered() || r.dragged() { 9.0 } else { 7.0 }, c);
+        p.text(
+            pos,
+            Align2::CENTER_CENTER,
+            format!("{}", k + 1),
+            font.clone(),
+            Color32::BLACK,
+        );
+        if r.dragged() {
+            band.enabled = true;
+            band.freq = x_to_freq(rect, pos.x + r.drag_delta().x);
+            band.gain_db =
+                y_to_db(rect, pos.y + r.drag_delta().y).clamp(-PARAM_MAX_DB, PARAM_MAX_DB);
+        }
+        if r.double_clicked() {
+            band.gain_db = 0.0;
+        }
+        if r.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                band.q = (band.q * (scroll * 0.005).exp()).clamp(MIN_Q, MAX_Q);
+            }
+        }
+        r.on_hover_text(format!(
+            "Pasmo {}: {:.0} Hz, {:+.1} dB, Q {:.2}\nprzeciągnij: częstotliwość i wzmocnienie, \
+             kółko: szerokość, dwuklik: 0 dB",
+            k + 1,
+            band.freq,
+            band.gain_db,
+            band.q
+        ));
+    }
+}
+
+/// Graphic equaliser: ten vertical sliders.
+fn graphic(ui: &mut egui::Ui, eq: &mut EqSettings, height: f32) {
+    ui.vertical(|ui| {
+        ui.label(RichText::new("Graficzny").small());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().slider_width = (height - 60.0).max(80.0);
+            for k in 0..GRAPHIC_BANDS {
+                ui.vertical(|ui| {
+                    ui.set_width(30.0);
+                    let g = &mut eq.graphic[k];
+                    ui.label(RichText::new(format!("{:+.0}", g)).small().monospace());
+                    let r = ui
+                        .add(
+                            egui::Slider::new(g, -GRAPHIC_MAX_DB..=GRAPHIC_MAX_DB)
+                                .vertical()
+                                .show_value(false),
+                        )
+                        .on_hover_text("dwuklik: 0 dB");
+                    if r.double_clicked() {
+                        *g = 0.0;
+                    }
+                    let f = GRAPHIC_FREQS[k];
+                    let name = if f >= 1000.0 {
+                        format!("{}k", f / 1000.0)
+                    } else {
+                        format!("{}", f.round())
+                    };
+                    ui.label(RichText::new(name).small());
+                });
+            }
+        });
+    });
+}
+
+/// Parametric bands and the cut filters as numbers.
+fn parametric(ui: &mut egui::Ui, eq: &mut EqSettings) {
+    ui.label(RichText::new("Parametryczny").small());
+    egui::Grid::new("bands")
+        .num_columns(6)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("");
+            ui.label("");
+            ui.label(RichText::new("kształt").small());
+            ui.label(RichText::new("Hz").small());
+            ui.label(RichText::new("dB").small());
+            ui.label(RichText::new("Q").small());
+            ui.end_row();
+            for (k, b) in eq.bands.iter_mut().enumerate() {
+                ui.label(
+                    RichText::new(format!("{}", k + 1))
+                        .color(BAND_COLORS[k])
+                        .strong(),
+                );
+                ui.checkbox(&mut b.enabled, "");
+                egui::ComboBox::from_id_salt(("shape", k))
+                    .width(100.0)
+                    .selected_text(shape_name(b.shape))
+                    .show_ui(ui, |ui| {
+                        for s in [Shape::LowShelf, Shape::Peak, Shape::HighShelf] {
+                            ui.selectable_value(&mut b.shape, s, shape_name(s));
+                        }
+                    });
+                ui.add(freq_value(&mut b.freq));
+                ui.add(
+                    egui::DragValue::new(&mut b.gain_db)
+                        .range(-PARAM_MAX_DB..=PARAM_MAX_DB)
+                        .speed(0.1)
+                        .max_decimals(1),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut b.q)
+                        .range(MIN_Q..=MAX_Q)
+                        .speed(0.01)
+                        .max_decimals(2),
+                );
+                ui.end_row();
+            }
+            for (name, cut) in [("HP", &mut eq.high_pass), ("LP", &mut eq.low_pass)] {
+                ui.label(RichText::new(name).strong());
+                ui.checkbox(&mut cut.enabled, "");
+                ui.label(RichText::new("12 dB/okt.").small());
+                ui.add(freq_value(&mut cut.freq));
+                ui.end_row();
+            }
+        });
+}
+
+fn freq_value(f: &mut f32) -> egui::DragValue<'_> {
+    let speed = (*f * 0.01).max(0.5);
+    egui::DragValue::new(f)
+        .range(MIN_FREQ..=MAX_FREQ)
+        .speed(speed)
+        .max_decimals(0)
+}
+
+fn shape_name(s: Shape) -> &'static str {
+    match s {
+        Shape::Peak => "dzwon",
+        Shape::LowShelf => "półka dolna",
+        Shape::HighShelf => "półka górna",
+    }
+}

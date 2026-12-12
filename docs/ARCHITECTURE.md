@@ -90,7 +90,7 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
 | `crates/lanbridge` | mostek JACK ↔ sieć: dowolny program jako węzeł | etap 1 |
 | `crates/dsp` | korektor, limiter, rampy, bramka (z loopera), później efekty; bez JACK | etap 3 |
 | `crates/engine` | ścieżki, magnetofon, mikser, odsłuchy, transport; bez JACK, testy offline | etap 2 |
-| `crates/recorder` | aplikacja: JACK, odbiorniki sieciowe, sesje, sterowanie (terminal; później GUI egui) | etap 2 |
+| `crates/recorder` | aplikacja: JACK, odbiorniki sieciowe, sesje, okno (egui): transport, konsola, korektor | etap 3 |
 
 ## Etapy
 
@@ -134,6 +134,8 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
      wyprzedzenie 1,5 ms = opóźnienie odsłuchu); pary stereo z sieci domyślnie rozłożone
      w panoramie na lewo i prawo; ustawienia w `session.json` (`mix`, `master`).
    - 3c. `recorder`: GUI - transport, uzbrajanie, konsola, panel korektora, stan sieci.
+     ✅ Okno egui zastąpiło terminal; miks zapisuje się w sesji 2 s po ostatniej zmianie
+     i przy zamknięciu; zamknięcie w trakcie nagrywania najpierw kończy podejście.
 4. Miksy odsłuchowe do muzyków, przyciszenia, suwaki „miks”/„ja” w mostku.
 5. Biblioteka efektów (od razu dostępna w looperze).
 6. Integracja z looperem (tempo i transport z recordera, pętle na osobnych ścieżkach).
