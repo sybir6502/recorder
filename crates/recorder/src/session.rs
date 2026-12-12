@@ -337,6 +337,8 @@ mod tests {
         let (mut s, created) = Session::open(&dir).unwrap();
         assert!(created);
         s.mix[4].eq.bands[2].gain_db = -4.5;
+        s.mix[2].gate.enabled = true;
+        s.mix[2].gate.threshold_db = -38.0;
         s.master.fader_db = -2.0;
         s.takes.push(Take {
             number: 1,
@@ -359,13 +361,18 @@ mod tests {
         // A partial mixer entry keeps the defaults for the rest.
         std::fs::write(
             dir.join(FILE),
-            r#"{"mix":[{"fader_db":-3.0,"eq":{"graphic":[1,2,3,4,5,6,7,8,9,10]}}]}"#,
+            r#"{"mix":[{"fader_db":-3.0,"eq":{"graphic":[1,2,3,4,5,6,7,8,9,10]},"gate":{"enabled":true}}]}"#,
         )
         .unwrap();
         let (s, _) = Session::open(&dir).unwrap();
         assert_eq!(s.mix[0].fader_db, -3.0);
         assert_eq!(s.mix[0].eq.graphic[9], 10.0);
         assert_eq!(s.mix[0].eq.bands, engine::dsp::EqSettings::default().bands);
+        assert!(s.mix[0].gate.enabled);
+        assert_eq!(
+            s.mix[0].gate.threshold_db,
+            engine::dsp::gate::DEFAULT_THRESHOLD_DB
+        );
         assert_eq!(s.mix[1], Strip::default());
         let _ = std::fs::remove_dir_all(&dir);
     }

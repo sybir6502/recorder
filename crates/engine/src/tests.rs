@@ -333,6 +333,48 @@ fn mixer_pans_fades_mutes_solos_and_limits() {
     assert!(control.status.take_master_peak(1) <= db_gain(-1.0) + 1e-6);
 }
 
+#[test]
+fn noise_gate_silences_the_mix_but_not_the_source() {
+    let (mut engine, mut control, _writer) = new(Config::new(FS, 1, temp_dir("gate")));
+    control.send(Command::Assign {
+        track: 0,
+        input: Some(0),
+    });
+    let mut strip = Strip {
+        pan: -1.0,
+        gate: dsp::GateSettings {
+            enabled: true,
+            threshold_db: -40.0,
+        },
+        ..Strip::default()
+    };
+    control.send(Command::Strip { track: 0, strip });
+    // Hum at −50 dB: muted after the hold and release (0.23 s).
+    let (l, _) = run_const(&mut engine, &[0.003], 200);
+    assert_eq!(l, 0.0);
+    assert!(control.status.gate_closed(0));
+    // The source (what is recorded) is untouched.
+    control.status.take_peak(0);
+    run_const(&mut engine, &[0.003], 1);
+    assert_eq!(control.status.take_peak(0), 0.003);
+    // A loud note opens it at once.
+    let (l, _) = run_const(&mut engine, &[0.5], 2);
+    near(l, 0.5);
+    assert!(!control.status.gate_closed(0));
+    // The threshold applies after the trim: +24 dB lifts the hum above it.
+    strip.trim_db = 24.0;
+    control.send(Command::Strip { track: 0, strip });
+    let (l, _) = run_const(&mut engine, &[0.003], 200);
+    near(l, 0.003 * db_gain(24.0));
+    // Off: everything passes.
+    strip.trim_db = 0.0;
+    strip.gate.enabled = false;
+    control.send(Command::Strip { track: 0, strip });
+    let (l, _) = run_const(&mut engine, &[0.003], 200);
+    near(l, 0.003);
+    assert!(!control.status.gate_closed(0));
+}
+
 fn db_gain(db: f32) -> f32 {
     dsp::db_to_gain(db)
 }

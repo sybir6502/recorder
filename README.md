@@ -83,6 +83,10 @@ Okno:
   - przycisk ● uzbraja ścieżkę do nagrywania;
   - pasek pod nim to poziom nagrywanego sygnału z lampką przesterowania;
   - wzmocnienie wejściowe i odwrócenie fazy (Ø);
+  - bramka szumów: G włącza ją, obok jest próg (−80…−10 dB). Bramka wycisza ścieżkę,
+    gdy sygnał jest cichszy od progu (szum, przesłuchy między frazami). G świeci na
+    zielono, gdy przepuszcza, a ciemnieje, gdy wycisza. Działa w miksie i odsłuchach;
+    nagranie zostaje bez zmian;
   - EQ otwiera korektor ścieżki;
   - panorama, M (wycisz), S (solo);
   - suwak ze wskaźnikiem po suwaku.

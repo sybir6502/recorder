@@ -22,6 +22,7 @@ pub const MAX_THRESHOLD_DB: f32 = -10.0;
 /// What the user sets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct GateSettings {
     /// Off: the gate passes everything.
     pub enabled: bool,

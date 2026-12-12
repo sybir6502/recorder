@@ -165,6 +165,8 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
    - 5a. Bramka szumów na każdej ścieżce (konieczna): `dsp::Gate` po wzmocnieniu
      wejściowym, przed korektorem; w pasku włącznik i próg w dB, wskaźnik otwarcia bramki;
      ustawienia w sesji. Nagranie pozostaje suche.
+     ✅ Gotowa bramka z loopera (histereza 6 dB, podtrzymanie 150 ms, wygaszanie 80 ms);
+     próg liczony po wzmocnieniu wejściowym; sprawdzona w oknie na szumie.
 6. Integracja z looperem (tempo i transport z recordera, pętle na osobnych ścieżkach).
 7. Magnetofon w pełni: bezstratne uzupełnianie nagrań (NACK), odtwarzanie i dogrywanie,
    punch-in, eksport.

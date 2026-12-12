@@ -7,7 +7,7 @@
 //! the moment recording started.
 //!
 //! The mixer ([`Strip`] per track, [`Master`]) works on the live signal only: takes are
-//! recorded dry, before trim, equaliser and fader. Enable the `serde` feature to store
+//! recorded dry, before trim, noise gate, equaliser and fader. Enable the `serde` feature to store
 //! mixer settings.
 
 mod engine;
@@ -30,6 +30,8 @@ pub use writer::{Writer, take_dir, track_file};
 
 /// Number of tracks.
 pub const TRACKS: usize = 16;
+// Per-track flags are bits of a `u32`.
+const _: () = assert!(TRACKS <= 32);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
@@ -108,6 +110,8 @@ pub struct Status {
     master_peaks: [AtomicU32; 2],
     /// Deepest limiter gain reduction, dB (positive).
     reduction: AtomicU32,
+    /// Bit per track: its noise gate is on and closed.
+    gates_closed: AtomicU32,
 }
 
 impl Status {
@@ -129,6 +133,19 @@ impl Status {
     /// Deepest gain reduction of the master limiter since the last call, dB (0 = none).
     pub fn take_reduction_db(&self) -> f32 {
         take(&self.reduction)
+    }
+
+    /// Whether a track's noise gate is on and silencing it (as of the last audio block).
+    pub fn gate_closed(&self, track: usize) -> bool {
+        self.gates_closed.load(Relaxed) & (1 << track) != 0
+    }
+
+    fn note_gate(&self, track: usize, closed: bool) {
+        if closed {
+            self.gates_closed.fetch_or(1 << track, Relaxed);
+        } else {
+            self.gates_closed.fetch_and(!(1 << track), Relaxed);
+        }
     }
 
     fn note_peak(&self, track: usize, peak: f32) {

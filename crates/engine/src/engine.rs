@@ -280,6 +280,8 @@ impl Engine {
             // Recording took the dry signal; now the block becomes the mix.
             let peak = self.strips[track].mix(&mut self.block, &mut self.buses, n);
             note(&self.status.post_peaks[track], peak);
+            self.status
+                .note_gate(track, self.strips[track].gate_closed());
         }
     }
 

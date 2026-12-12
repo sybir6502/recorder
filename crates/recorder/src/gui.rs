@@ -10,6 +10,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Sen
 use engine::dsp::eq::{
     GRAPHIC_BANDS, GRAPHIC_FREQS, GRAPHIC_MAX_DB, MAX_FREQ, MAX_Q, MIN_FREQ, MIN_Q, PARAM_MAX_DB,
 };
+use engine::dsp::gate::{MAX_THRESHOLD_DB, MIN_THRESHOLD_DB};
 use engine::dsp::{EqSettings, Shape, gain_to_db};
 use engine::{Command, Control, FADER_MAX_DB, FADER_MIN_DB, Strip, TRACKS, TRIM_MAX_DB};
 
@@ -615,6 +616,8 @@ impl Gui<'_> {
                         ui.toggle_value(&mut s.invert, "Ø")
                             .on_hover_text("Odwrócenie fazy");
                     });
+                    let closed = self.control.status.gate_closed(k);
+                    gate_control(ui, &mut s.gate, closed);
                     let eq_text = if s.eq.enabled && !s.eq.is_flat() {
                         RichText::new("EQ").color(BLUE).strong()
                     } else {
@@ -877,6 +880,42 @@ enum Icon {
 }
 
 /// Draws a symbol (the default fonts have no ● or ■).
+/// Noise gate: an on/off button that lights green while the gate passes sound and dims
+/// while it silences the track, and the threshold.
+fn gate_control(ui: &mut egui::Ui, gate: &mut engine::dsp::GateSettings, closed: bool) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let (fill, text) = match (gate.enabled, closed) {
+            (false, _) => (ui.visuals().widgets.inactive.bg_fill, Color32::GRAY),
+            (true, false) => (GREEN, Color32::BLACK),
+            (true, true) => (Color32::from_rgb(40, 70, 45), Color32::from_gray(160)),
+        };
+        let button = egui::Button::new(RichText::new("G").strong().color(text))
+            .fill(fill)
+            .min_size(Vec2::new(20.0, 20.0));
+        if ui
+            .add(button)
+            .on_hover_text(
+                "Bramka szumów: wycisza ścieżkę, gdy sygnał jest cichszy niż próg \
+                 (szum, przesłuchy między frazami). Zielona - przepuszcza, ciemna - wycisza. \
+                 Nie wpływa na nagranie.",
+            )
+            .clicked()
+        {
+            gate.enabled = !gate.enabled;
+        }
+        ui.add_enabled(
+            gate.enabled,
+            egui::DragValue::new(&mut gate.threshold_db)
+                .range(MIN_THRESHOLD_DB..=MAX_THRESHOLD_DB)
+                .speed(0.2)
+                .max_decimals(0)
+                .suffix(" dB"),
+        )
+        .on_hover_text("Próg bramki (po wzmocnieniu wejściowym)");
+    });
+}
+
 fn paint_icon(ui: &egui::Ui, icon: Icon, at: Pos2, radius: f32, color: Color32) {
     match icon {
         Icon::None => {}

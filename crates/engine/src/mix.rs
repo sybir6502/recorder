@@ -1,6 +1,6 @@
 //! Mixer: a channel strip per track, the master bus and the monitor mixes.
 //!
-//! Track: source → trim and polarity → equaliser → fader (with mute and solo) → pan →
+//! Track: source → trim and polarity → noise gate → equaliser → fader (with mute and solo) → pan →
 //! master. Master: equaliser → fader → limiter → outputs. Recording takes the source before
 //! all of this, so the mix stays non-destructive. Every change glides (no clicks).
 //!
@@ -8,7 +8,7 @@
 //! solo does not - it is only for the engineer's ears) times a send gain per mix, then a
 //! limiter.
 
-use dsp::{Eq, EqSettings, Limiter, Ramp, db_to_gain, pan_gains};
+use dsp::{Eq, EqSettings, Gate, GateSettings, Limiter, Ramp, db_to_gain, pan_gains};
 
 /// Fader position at or below which the channel is silent.
 pub const FADER_MIN_DB: f32 = -60.0;
@@ -32,6 +32,8 @@ pub struct Strip {
     pub trim_db: f32,
     /// Flips the polarity of the signal.
     pub invert: bool,
+    /// Noise gate after the trim (threshold relative to the trimmed signal).
+    pub gate: GateSettings,
     /// Channel equaliser.
     pub eq: EqSettings,
     /// Fader in dB; at or below [`FADER_MIN_DB`] the track is silent.
@@ -49,6 +51,7 @@ impl Default for Strip {
         Strip {
             trim_db: 0.0,
             invert: false,
+            gate: GateSettings::default(),
             eq: EqSettings::default(),
             fader_db: 0.0,
             pan: 0.0,
@@ -108,6 +111,7 @@ pub(crate) struct StripState {
     sends: [Ramp; MONITORS],
     left: Ramp,
     right: Ramp,
+    gate: Gate,
     eq: Eq,
 }
 
@@ -124,6 +128,7 @@ impl StripState {
             sends: [ramp(0.0); MONITORS],
             left: ramp(l),
             right: ramp(r),
+            gate: Gate::new(sample_rate),
             eq: Eq::new(sample_rate),
         }
     }
@@ -131,6 +136,7 @@ impl StripState {
     pub fn set(&mut self, s: &Strip) {
         self.settings = *s;
         self.pre.set(trim_gain(s));
+        self.gate.set(s.gate);
         self.eq.set(&s.eq);
         let (l, r) = pan_gains(s.pan);
         self.left.set(l);
@@ -144,6 +150,11 @@ impl StripState {
         let fader = fader_gain(s.fader_db);
         self.post.set(if on { fader } else { 0.0 });
         self.mon.set(if s.mute { 0.0 } else { fader });
+    }
+
+    /// Whether the noise gate is on and currently silencing the track.
+    pub fn gate_closed(&self) -> bool {
+        !self.gate.is_open()
     }
 
     /// Sets the linear send gain of this track to monitor mix `m`.
@@ -169,6 +180,9 @@ impl StripState {
         }
         let buf = &mut buf[..n];
         self.pre.apply(buf);
+        for x in buf.iter_mut() {
+            *x = self.gate.process(*x);
+        }
         self.eq.process(buf);
         let (pl, pr) = (&mut bus.pan_l[..n], &mut bus.pan_r[..n]);
         for (l, r) in pl.iter_mut().zip(pr.iter_mut()) {
