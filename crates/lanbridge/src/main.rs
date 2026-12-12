@@ -289,7 +289,8 @@ fn status_line(
     if rx.stream != 0 {
         s += &format!(
             "odbiór {:08x}: {} pak/s {:.1} Mbit/s, bufor {:.1} ms (cel {:.1}), \
-             zegar {:+.1} ppm, zgubione {}, spóźnione {}, braki {} ramek, resync {}",
+             zegar {:+.1} ppm, zgubione {}, spóźnione {}, braki {} ramek, ukryte {} ramek, \
+             resync {}",
             rx.stream,
             rx.packets - prx.packets,
             (rx.bytes - prx.bytes) as f64 * 8e-6,
@@ -299,6 +300,7 @@ fn status_line(
             rx.lost,
             rx.late,
             rx.underrun_frames,
+            rx.concealed_frames,
             rx.resyncs,
         );
         if rx.rate != 0 && rx.rate != sample_rate as u64 {

@@ -27,6 +27,8 @@ pub struct Stats {
     pub resyncs: AtomicU64,
     /// Output frames played while the buffer had no data for them.
     pub underrun_frames: AtomicU64,
+    /// Stream frames filled in by loss concealment (lost, late or not yet arrived).
+    pub concealed_frames: AtomicU64,
     /// Smoothed buffer fill, frames.
     pub fill: AtomicI64,
     /// Buffer target: jitter margin + sender block + receiver block, frames.
@@ -55,6 +57,7 @@ pub struct StatsSnapshot {
     pub late: u64,
     pub resyncs: u64,
     pub underrun_frames: u64,
+    pub concealed_frames: u64,
     pub fill: i64,
     pub target: i64,
     pub ratio_ppb: i64,
@@ -78,6 +81,7 @@ impl Stats {
             late: self.late.load(Relaxed),
             resyncs: self.resyncs.load(Relaxed),
             underrun_frames: self.underrun_frames.load(Relaxed),
+            concealed_frames: self.concealed_frames.load(Relaxed),
             fill: self.fill.load(Relaxed),
             target: self.target.load(Relaxed),
             ratio_ppb: self.ratio_ppb.load(Relaxed),

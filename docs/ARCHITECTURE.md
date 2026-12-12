@@ -100,8 +100,9 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
    regulatorem zegara, historia odtwarzania (`heard`), ping/RTT, mostek JACK.
    ✅ Sprawdzone na PipeWire w pętli lokalnej (kwanty 64-1024, zmiana kwantu w trakcie):
    bufor dobierany sam z bloków obu stron (protokół v2), czysty start, wątki sieciowe
-   z priorytetem czasu rzeczywistego (60 s bez braków przy kwancie 128).
-   Do zrobienia: pomiary na prawdziwym sprzęcie w LAN, ukrywanie strat.
+   z priorytetem czasu rzeczywistego (60 s bez braków przy kwancie 128), ukrywanie strat
+   (powtarzanie okresu, wyciszanie, przejście krzyżowe - bez trzasków).
+   Do zrobienia: pomiary na prawdziwym sprzęcie w LAN.
 2. Silnik recordera: 16 ścieżek z sieci i wejść lokalnych, nagrywanie z wyrównaniem czasu,
    zapis na dysk, sesje.
 3. Mikser z korektorem, GUI.

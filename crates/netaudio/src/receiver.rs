@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
+use crate::conceal;
 use crate::interp::{HALF, SincTable, TAPS};
 use crate::packet::{AudioChunk, FLAG_BLOCK_END};
 use crate::stats::Stats;
@@ -127,12 +128,37 @@ impl BlockClock {
     }
 }
 
+/// A run of missing frames being concealed: where it started and the period repeated
+/// (0 = no usable history: silence).
+#[derive(Clone, Copy)]
+struct Gap {
+    start: u64,
+    lag: u64,
+}
+
 pub struct Receiver {
     cfg: ReceiverConfig,
     clock: BlockClock,
     table: SincTable,
     ring: Vec<f32>,
+    /// Which frame each ring slot holds (`u64::MAX` = none): stale or missing frames are
+    /// never played, and the history before a gap stays available for concealment.
+    tags: Vec<u64>,
     mask: u64,
+    /// Frames below this are final (received or concealed); later packets for them are
+    /// late.
+    committed: u64,
+    gap: Option<Gap>,
+    /// The real signal resumed at this frame after a gap: crossfade into it.
+    resume: Option<(u64, Gap)>,
+    /// Mono history for the period search.
+    scratch: Vec<f32>,
+    conceal_window: usize,
+    min_lag: usize,
+    max_lag: usize,
+    hold: u64,
+    fade: u64,
+    xfade: u64,
     running: bool,
     stream: u32,
     /// Read position in the sender's clock (+ `BIAS`): integer and fractional part.
@@ -179,6 +205,10 @@ impl Receiver {
             .next_power_of_two();
         let wn = 2.0 * std::f64::consts::PI * LOOP_HZ;
         let fs = cfg.sample_rate as f64;
+        let frames = |s: f64| ((s * fs).round() as usize).max(1);
+        let conceal_window = frames(conceal::WINDOW_S);
+        let min_lag = frames(conceal::MIN_LAG_S);
+        let max_lag = frames(conceal::MAX_LAG_S).max(min_lag);
         Receiver {
             cfg: ReceiverConfig {
                 capacity: cap,
@@ -187,7 +217,18 @@ impl Receiver {
             table: SincTable::new(),
             clock: BlockClock::new(),
             ring: vec![0.0; cap * cfg.channels],
+            tags: vec![u64::MAX; cap],
             mask: cap as u64 - 1,
+            committed: 0,
+            gap: None,
+            resume: None,
+            scratch: vec![0.0; conceal_window + max_lag],
+            conceal_window,
+            min_lag,
+            max_lag,
+            hold: frames(conceal::HOLD_S) as u64,
+            fade: frames(conceal::FADE_S) as u64,
+            xfade: frames(conceal::XFADE_S) as u64,
             running: false,
             stream: 0,
             pos_i: 0,
@@ -239,6 +280,98 @@ impl Receiver {
 
     fn clear_ring(&mut self) {
         self.ring.fill(0.0);
+        self.tags.fill(u64::MAX);
+        self.committed = 0;
+        self.gap = None;
+        self.resume = None;
+    }
+
+    fn valid(&self, f: u64) -> bool {
+        self.tags[(f & self.mask) as usize] == f
+    }
+
+    /// The period to repeat for a gap starting at `start`, from the mono sum of the frames
+    /// before it; 0 if they are not all there.
+    fn find_lag(&mut self, start: u64) -> u64 {
+        let n = self.scratch.len() as u64;
+        let Some(first) = start.checked_sub(n) else {
+            return 0;
+        };
+        let channels = self.cfg.channels;
+        for (i, f) in (first..start).enumerate() {
+            if !self.valid(f) {
+                return 0;
+            }
+            let base = (f & self.mask) as usize * channels;
+            self.scratch[i] = self.ring[base..base + channels].iter().sum();
+        }
+        conceal::best_period(
+            &self.scratch,
+            self.conceal_window,
+            self.min_lag,
+            self.max_lag,
+        ) as u64
+    }
+
+    /// Channel `c` of the concealment of `gap` at frame `f`: the last period before the gap
+    /// repeated, faded out if the gap is long.
+    fn concealed(&self, gap: Gap, f: u64, c: usize) -> f32 {
+        let d = f - gap.start;
+        let g = conceal::gain(d, self.hold, self.fade);
+        if gap.lag == 0 || g == 0.0 {
+            return 0.0;
+        }
+        let src = gap.start - gap.lag + d % gap.lag;
+        if !self.valid(src) {
+            return 0.0;
+        }
+        g * self.ring[(src & self.mask) as usize * self.cfg.channels + c]
+    }
+
+    /// Makes every frame below `end` final: missing ones are concealed, and the first real
+    /// frames after a gap crossfade from the concealment. Each frame is visited once.
+    fn commit_to(&mut self, end: u64) {
+        let channels = self.cfg.channels;
+        for f in self.committed.max(self.horizon())..end {
+            let base = (f & self.mask) as usize * channels;
+            if !self.valid(f) {
+                let gap = match self.gap {
+                    Some(g) => g,
+                    None => {
+                        let g = Gap {
+                            start: f,
+                            lag: self.find_lag(f),
+                        };
+                        self.gap = Some(g);
+                        self.resume = None;
+                        g
+                    }
+                };
+                for c in 0..channels {
+                    self.ring[base + c] = self.concealed(gap, f, c);
+                }
+                self.tags[(f & self.mask) as usize] = f;
+                Stats::add(&self.stats.concealed_frames, 1);
+                continue;
+            }
+            if let Some(gap) = self.gap.take() {
+                self.resume = Some((f, gap));
+            }
+            if let Some((at, gap)) = self.resume {
+                let d = f - at;
+                if d >= self.xfade {
+                    self.resume = None;
+                } else {
+                    let w = (d + 1) as f32 / (self.xfade + 1) as f32;
+                    for c in 0..channels {
+                        let old = self.concealed(gap, f, c);
+                        let new = self.ring[base + c];
+                        self.ring[base + c] = old + w * (new - old);
+                    }
+                }
+            }
+        }
+        self.committed = self.committed.max(end);
     }
 
     /// The target the block sizes call for now.
@@ -276,9 +409,8 @@ impl Receiver {
         self.peak_left = PEAK_WINDOW;
     }
 
-    /// Moves the read position by `shift` frames (either way), clearing what falls behind.
+    /// Moves the read position by `shift` frames (either way).
     fn shift_pos(&mut self, shift: f64) {
-        let old_horizon = self.horizon();
         let adv = self.pos_f + shift;
         let whole = adv.floor();
         self.pos_f = adv - whole;
@@ -286,7 +418,6 @@ impl Receiver {
         if self.pos_i == 0 {
             self.pos_f = self.pos_f.max(0.0);
         }
-        self.clear_between(old_horizon, self.horizon());
     }
 
     /// Learns the sender's block size from the spans between block-end packets.
@@ -335,8 +466,14 @@ impl Receiver {
         }
         let cap = self.cfg.capacity as u64;
         let horizon = self.horizon();
-        if end <= horizon {
-            if horizon - end > cap {
+        // Frames already played, or made final (concealed) for playback, take no data.
+        let accept_from = if self.align_left > 0.0 {
+            horizon
+        } else {
+            horizon.max(self.committed)
+        };
+        if end <= accept_from {
+            if horizon.saturating_sub(end) > cap {
                 // The sender's clock jumped backwards: start over at the new position.
                 Stats::add(&self.stats.resyncs, 1);
                 self.clear_ring();
@@ -354,14 +491,24 @@ impl Receiver {
             self.clear_ring();
             self.sync_to(end);
         }
-        let horizon = self.horizon();
+        let accept_from = if self.align_left > 0.0 {
+            self.horizon()
+        } else {
+            self.horizon().max(self.committed)
+        };
         let channels = self.cfg.channels;
         let cc = h.ch_count as usize;
         let first = h.ch_first as usize;
         let data = chunk.data();
-        for f in ts.max(horizon)..end {
+        for f in ts.max(accept_from)..end {
             let src = &data[(f - ts) as usize * cc..][..cc];
-            let base = (f & self.mask) as usize * channels;
+            let slot = (f & self.mask) as usize;
+            let base = slot * channels;
+            if self.tags[slot] != f {
+                // A frame not seen yet: its other channel groups may never come.
+                self.ring[base..base + channels].fill(0.0);
+                self.tags[slot] = f;
+            }
             for (c, &s) in src.iter().enumerate() {
                 let ch = first + c;
                 if ch < channels {
@@ -446,9 +593,13 @@ impl Receiver {
             self.fill_avg = target;
             self.align_left -= dt;
             if self.align_left <= 0.0 {
-                // Hand over to the rate loop, which starts from the placed fill.
+                // Hand over to the rate loop, which starts from the placed fill, and to
+                // concealment, which starts at the read position.
                 self.peak_cur = self.align_peak;
                 self.peak_left = PEAK_WINDOW;
+                self.committed = 0;
+                self.gap = None;
+                self.resume = None;
             }
         }
         self.peak_left -= dt;
@@ -467,9 +618,7 @@ impl Receiver {
             // slowly pulling the rate for many seconds.
             Stats::add(&self.stats.resyncs, 1);
             let end = self.newest;
-            let old_horizon = self.horizon();
             self.sync_to(end);
-            self.clear_between(old_horizon, self.horizon());
         }
         let err = (self.fill_avg - target).clamp(-threshold, threshold);
         let max = self.cfg.max_ppm * 1e-6;
@@ -485,7 +634,12 @@ impl Receiver {
             ratio: self.ratio,
         };
 
-        // Playback.
+        // Playback. Every frame the interpolator reads in this block is made final first
+        // (while placing playback the output is muted, so missing frames do not matter).
+        if !aligning {
+            let reach = (self.pos_f + frames as f64 * self.ratio).ceil() as u64;
+            self.commit_to(self.pos_i + reach + HALF as u64 + 1);
+        }
         let channels = self.cfg.channels;
         let used = outs.len().min(channels);
         let mut underrun = 0u64;
@@ -504,14 +658,10 @@ impl Receiver {
                 }
                 out[k] = acc;
             }
-            let old_horizon = self.horizon();
             self.pos_f += self.ratio;
             let whole = self.pos_f.floor();
             self.pos_f -= whole;
             self.pos_i += whole as u64;
-            // Frames behind the interpolator are never read again: clear them so a late
-            // packet or the next lap of the ring cannot replay stale audio.
-            self.clear_between(old_horizon, self.horizon());
         }
         let silent = if aligning { 0 } else { used };
         for out in outs.iter_mut().skip(silent) {
@@ -530,20 +680,9 @@ impl Receiver {
         if !self.running || frames == 0 {
             return;
         }
-        let old_horizon = self.horizon();
         let adv = self.pos_f + frames as f64 * self.ratio;
         let whole = adv.floor();
         self.pos_f = adv - whole;
         self.pos_i += whole as u64;
-        self.clear_between(old_horizon, self.horizon());
-    }
-
-    fn clear_between(&mut self, from: u64, to: u64) {
-        let channels = self.cfg.channels;
-        let n = to.saturating_sub(from).min(self.cfg.capacity as u64);
-        for f in from..from + n {
-            let base = (f & self.mask) as usize * channels;
-            self.ring[base..base + channels].fill(0.0);
-        }
     }
 }

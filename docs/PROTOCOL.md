@@ -95,8 +95,13 @@ znaczniki czasu w strumieniu.
   jest nieznane.
 - **Xrun odbiorcy**: pominięte cykle (luka w zegarze ramek) przesuwają odtwarzanie
   (`Receiver::skip`), żeby nie zbierać opóźnienia.
-- **Utrata**: brakujące ramki to cisza (ukrywanie strat - później). Duży skok znaczników
-  czasu albo długie zagłodzenie bufora = ponowna synchronizacja.
+- **Utrata**: ramki, których nie ma, gdy interpolator ich potrzebuje (zgubione, spóźnione,
+  zagłodzony bufor), są ukrywane (`conceal.rs`): odbiornik powtarza ostatni okres sygnału
+  sprzed luki (okres z autokorelacji sumy kanałów, 2,5-15 ms), przez 10 ms w pełni, potem
+  wycisza w 20 ms; gdy sygnał wraca - przejście krzyżowe 2,5 ms. Pakiety dla ramek już
+  ukrytych są spóźnione. Każde miejsce pierścienia pamięta numer swojej ramki, więc nieaktualne
+  dane nigdy nie są odtwarzane, a historia przed luką zostaje do ukrywania.
+  Duży skok znaczników czasu albo długie zagłodzenie bufora = ponowna synchronizacja.
 - **Historia odtwarzania**: dla każdego bloku wyjścia zapisuje, którą pozycję zegara nadawcy
   wtedy odtwarzano. Węzeł liczy z niej `heard` dla swojego wejścia:
   `heard(t) = odtwarzane(t − L)`, gdzie `L` to opóźnienie wejście+wyjście węzła.

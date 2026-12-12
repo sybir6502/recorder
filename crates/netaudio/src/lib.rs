@@ -5,6 +5,7 @@
 //! is allocation- and lock-free; sockets live in [`SendWorker`] / [`RecvWorker`] threads,
 //! which can run with real-time priority ([`rt`]).
 
+pub mod conceal;
 pub mod history;
 pub mod interp;
 pub mod net;

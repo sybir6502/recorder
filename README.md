@@ -41,8 +41,9 @@ w trakcie). Opcje: `--listen 0.0.0.0:9500` (adres odbioru), `--outputs 2`, `--bu
 `--name`, `--no-connect`, `--quiet`.
 
 Co sekundę mostek wypisuje: pakiety/s i pasmo, wypełnienie bufora i jego cel, różnicę
-zegarów kart (ppm), zgubione i spóźnione pakiety, braki ramek, ponowne synchronizacje, RTT
-i xruny. Przez pierwsze 0,25 s po przyjściu strumienia wyjście jest wyciszone (ustawianie
+zegarów kart (ppm), zgubione i spóźnione pakiety, braki ramek, ramki ukryte (zgubione
+fragmenty są zastępowane powtórzeniem dźwięku sprzed luki, bez trzasków), ponowne
+synchronizacje, RTT i xruny. Przez pierwsze 0,25 s po przyjściu strumienia wyjście jest wyciszone (ustawianie
 bufora).
 Przy stałym `braki` i `resync` (nie rosną) połączenie jest czyste.
 

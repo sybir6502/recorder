@@ -257,7 +257,7 @@ fn callback_wakeup_jitter_does_not_disturb_the_lock() {
 }
 
 #[test]
-fn lost_packets_become_silence_without_resync() {
+fn lost_packets_are_concealed_without_resync() {
     let run = simulate(
         Net {
             loss: 0.01,
@@ -269,8 +269,7 @@ fn lost_packets_become_silence_without_resync() {
     let s = run.stats.snapshot();
     assert_eq!(s.resyncs, 0);
     assert!(run.rx.is_running());
-    // Only the missing packets' frames are wrong; everything else is still exact.
-    assert!(run.worst_err > 0.1);
+    assert!(s.concealed_frames > 0);
 }
 
 #[test]
@@ -566,4 +565,66 @@ fn follows_a_block_size_change() {
     }
     assert_eq!(underruns, [0, 0, 0]);
     assert_eq!(stats.snapshot().late, 0);
+}
+
+/// One channel of `signal(0, ..)` in 64-frame packets arriving just after each block, minus
+/// the packets `lost` rejects. Returns, per output frame after the start window, the
+/// output and the ideal signal at the position played.
+fn mono_run(blocks: usize, lost: impl Fn(usize) -> bool) -> (Vec<(f32, f32)>, Arc<Stats>) {
+    let stats = Arc::new(Stats::default());
+    let mut rx = Receiver::new(ReceiverConfig::new(1, FS, 96), stats.clone());
+    let mut out = vec![0.0f32; BLOCK];
+    let mut res = Vec::new();
+    let period = (BLOCK as u64 * 1_000_000_000) / FS as u64;
+    for k in 0..blocks {
+        let t = (k as u64 + 1) * period;
+        if !lost(k) {
+            let mut c = chunk(1, k as u32, 50_000 + (k * BLOCK) as u64, BLOCK, 1);
+            c.header.flags = FLAG_BLOCK_END;
+            c.arrival_ns = t;
+            assert_no_alloc(|| rx.push(&c));
+        }
+        let p = assert_no_alloc(|| rx.process(&mut [&mut out[..]], BLOCK, t + 100_000));
+        if let Some(p) = p
+            && k as f64 * BLOCK as f64 / FS as f64 > 0.3
+        {
+            for (i, &y) in out.iter().enumerate() {
+                res.push((y, signal(0, p.pos + i as f64 * p.ratio)));
+            }
+        }
+    }
+    (res, stats)
+}
+
+/// A lost packet of a steady tone is filled with the tone, not silence.
+#[test]
+fn lost_packet_is_concealed() {
+    let (clean, _) = mono_run(400, |_| false);
+    let (res, stats) = mono_run(400, |k| k == 300);
+    assert_eq!(stats.snapshot().concealed_frames, BLOCK as u64);
+    let worst = res.iter().map(|(y, s)| (y - s).abs()).fold(0.0, f32::max);
+    let clean_worst = clean.iter().map(|(y, s)| (y - s).abs()).fold(0.0, f32::max);
+    // Silence would be off by the full amplitude (0.5).
+    assert!(worst < 0.1, "concealed error {worst} (clean {clean_worst})");
+}
+
+/// A long dropout fades out and the signal comes back without a step: no click at
+/// either end.
+#[test]
+fn resumes_after_a_dropout_without_a_click() {
+    // 300 ms of nothing, shorter than going idle.
+    let (res, stats) = mono_run(1200, |k| (400..625).contains(&k));
+    let s = stats.snapshot();
+    assert_eq!(s.resyncs, 0);
+    assert!(s.concealed_frames > 14_000, "{s:?}");
+    // The tone moves at most 0.5 * 2π * 997 / 48000 ≈ 0.065 per sample.
+    let step = res
+        .windows(2)
+        .map(|w| (w[1].0 - w[0].0).abs())
+        .fold(0.0, f32::max);
+    assert!(step < 0.1, "largest step {step}");
+    // And it does come back exactly.
+    let tail = &res[res.len() - 2000..];
+    let worst = tail.iter().map(|(y, s)| (y - s).abs()).fold(0.0, f32::max);
+    assert!(worst < 2e-3, "after the dropout: {worst}");
 }
