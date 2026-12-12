@@ -89,7 +89,7 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
 | `crates/netaudio` | protokół: pakiety, nadajnik, odbiornik z buforem i dopasowaniem zegara, historia odtwarzania; bez JACK | etap 1 |
 | `crates/lanbridge` | mostek JACK ↔ sieć: dowolny program jako węzeł | etap 1 |
 | `crates/dsp` | korektor, efekty, bramka (przeniesiona z loopera) | planowany |
-| `crates/engine` | ścieżki, magnetofon, mikser, odsłuchy, transport; bez JACK, testy offline | planowany |
+| `crates/engine` | ścieżki, magnetofon, mikser, odsłuchy, transport; bez JACK, testy offline | etap 2 |
 | `crates/recorder` | aplikacja: JACK, zapis/odczyt dysku, sesje, GUI (egui), sterowanie | planowany |
 
 ## Etapy
@@ -104,7 +104,18 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
    (powtarzanie okresu, wyciszanie, przejście krzyżowe - bez trzasków).
    Do zrobienia: pomiary na prawdziwym sprzęcie w LAN.
 2. Silnik recordera: 16 ścieżek z sieci i wejść lokalnych, nagrywanie z wyrównaniem czasu,
-   zapis na dysk, sesje.
+   zapis na dysk, sesje. Decyzje: nagrania jako WAV float32, jeden plik na ścieżkę i podejście
+   (od razu czytelne w DAW); sterowanie z terminala klawiszami do czasu GUI; strumień z sieci
+   trafia na ścieżki według portu, na który przychodzi (mapowanie w pliku sesji).
+   - 2a. `engine`: ścieżki (źródło = numer wejścia), transport (stop/nagrywanie), wskaźniki
+     szczytowe, miks odsłuchowy (suma), nagrywanie uzbrojonych ścieżek z kompensacją
+     opóźnienia wejścia (ramka złapana w chwili `t` należy do `t − L`), wątek zapisu WAV
+     (kolejki `rtrb`, nagłówek odświeżany co sekundę, żeby awaria nie psuła pliku).
+     Polecenia i stan przez kolejki i atomiki; testy offline.
+   - 2b. `recorder`: klient JACK, odbiorniki `netaudio` na portach z sesji (wejścia
+     sieciowe = wyjścia odbiorników po dopasowaniu zegara, wyrównane jak wejście na żywo;
+     wyrównanie po `heard` - etap 4), sesja (katalog z `session.json` i podejściami),
+     interfejs w terminalu: uzbrajanie, nagrywanie, wskaźniki.
 3. Mikser z korektorem, GUI.
 4. Miksy odsłuchowe do muzyków, przyciszenia, suwaki „miks”/„ja” w mostku.
 5. Biblioteka efektów (od razu dostępna w looperze).
