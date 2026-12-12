@@ -15,58 +15,94 @@ use std::sync::atomic::{AtomicBool, Ordering::Acquire, Ordering::Release};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::{Clip, PlayShared, Seek, TRACKS};
+use crate::{CROSSFADE, Clip, PlayShared, Seek, Segment, TRACKS, segment_gain};
 
 /// Samples read per track at a time.
 const CHUNK: usize = 4096;
 
 type Wav = hound::WavReader<BufReader<File>>;
 
-/// One played track: silence until its clip starts, then the file, then silence.
-struct Source {
-    silence: u64,
-    wav: Option<Wav>,
+/// One segment being played: its file and the frame the file is positioned at.
+struct Part {
+    seg: Segment,
+    wav: Wav,
+    frames: u64,
+    next: u64,
 }
 
-impl Source {
-    /// Opens `clip` for playback from timeline position `pos`; `None` if it cannot be
-    /// played (missing or unreadable file).
-    fn open(clip: &Clip, pos: u64) -> Option<Source> {
-        let mut wav = hound::WavReader::open(&clip.path).ok()?;
+impl Part {
+    fn open(seg: &Segment) -> Option<Part> {
+        let wav = hound::WavReader::open(&seg.path).ok()?;
         let spec = wav.spec();
         if spec.channels != 1 || spec.sample_format != hound::SampleFormat::Float {
             return None;
         }
-        let silence = clip.start.saturating_sub(pos);
-        let offset = pos.saturating_sub(clip.start);
-        let wav = if offset < wav.duration() as u64 {
-            wav.seek(offset as u32).ok()?;
-            Some(wav)
-        } else {
-            None
-        };
-        Some(Source { silence, wav })
+        Some(Part {
+            frames: wav.duration() as u64,
+            seg: seg.clone(),
+            wav,
+            next: 0,
+        })
+    }
+
+    /// Adds this segment's sound for timeline frames `at..at + out.len()` to `out`.
+    fn add(&mut self, at: u64, out: &mut [f32]) {
+        let half = CROSSFADE / 2;
+        let s = &self.seg;
+        // Where it is heard (with the crossfades) and where the file has sound.
+        let lo = s.from.saturating_sub(half).max(s.start).max(at);
+        let hi =
+            s.to.saturating_add(half)
+                .min(s.start + self.frames)
+                .min(at + out.len() as u64);
+        if lo >= hi {
+            return;
+        }
+        let frame = lo - s.start;
+        if frame != self.next {
+            if self.wav.seek(frame as u32).is_err() {
+                return;
+            }
+            self.next = frame;
+        }
+        let (from, to) = (s.from, s.to);
+        let want = (hi - lo) as usize;
+        let mut pos = lo;
+        // `take` before reading: a sample pulled from the file must not be lost.
+        for v in self.wav.samples::<f32>().take(want) {
+            let v = v.ok().filter(|v| v.is_finite()).unwrap_or(0.0);
+            out[(pos - at) as usize] += v * segment_gain(pos, from, to);
+            pos += 1;
+        }
+        self.next = frame + (pos - lo);
+    }
+}
+
+/// One played track: its segments, read in step with the timeline.
+struct Source {
+    parts: Vec<Part>,
+    pos: u64,
+}
+
+impl Source {
+    /// Opens `clip` for playback from timeline position `pos`; `None` if nothing of it
+    /// can be played (missing or unreadable files).
+    fn open(clip: &Clip, pos: u64) -> Option<Source> {
+        let parts: Vec<Part> = clip.segments.iter().filter_map(Part::open).collect();
+        (!parts.is_empty()).then_some(Source { parts, pos })
     }
 
     fn read(&mut self, out: &mut [f32]) {
-        let mut k = 0;
-        while k < out.len() && self.silence > 0 {
-            out[k] = 0.0;
-            k += 1;
-            self.silence -= 1;
+        out.fill(0.0);
+        let half = CROSSFADE / 2;
+        let end = self.pos;
+        // Parts already played are closed.
+        self.parts
+            .retain(|p| p.seg.to.saturating_add(half).min(p.seg.start + p.frames) > end);
+        for p in self.parts.iter_mut() {
+            p.add(self.pos, out);
         }
-        if let Some(wav) = self.wav.as_mut() {
-            // `take` before reading: a sample pulled from the file must not be lost.
-            let want = out.len() - k;
-            for s in wav.samples::<f32>().take(want) {
-                out[k] = s.ok().filter(|v| v.is_finite()).unwrap_or(0.0);
-                k += 1;
-            }
-            if k < out.len() {
-                self.wav = None; // the end of the file
-            }
-        }
-        out[k..].fill(0.0);
+        self.pos += out.len() as u64;
     }
 }
 

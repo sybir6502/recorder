@@ -19,7 +19,7 @@ use engine::{
 };
 
 use crate::NetLink;
-use crate::session::{Session, Take};
+use crate::session::{Punch, PunchRange, Session, Take};
 
 /// What the window shows besides the session and the engine status.
 pub struct View {
@@ -43,6 +43,8 @@ const CLIP: f32 = 0.99;
 const CLIP_HOLD: Duration = Duration::from_secs(2);
 /// Mixer changes are saved this long after the last one.
 const SAVE_AFTER: Duration = Duration::from_secs(2);
+/// Seconds a punch-in recording starts before its range.
+const PRE_ROLL_S: u64 = 2;
 /// EQ curve range, dB.
 const CURVE_DB: f32 = 18.0;
 
@@ -72,6 +74,8 @@ struct Pending {
     asked: Instant,
     /// The engine confirmed the start.
     started: bool,
+    /// A punch-in: its range and what it is laid over.
+    punch: Option<Punch>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -348,21 +352,44 @@ impl Gui<'_> {
                 let seconds = status.position.load(Relaxed) as f64 / self.view.sample_rate as f64;
                 let number = t.number;
                 let tracks = t.tracks.clone();
-                for &track in &tracks {
-                    self.session.clips[track - 1] = Some(number);
+                let start = status.take_start.load(Relaxed);
+                let end = start + status.position.load(Relaxed);
+                // A punch-in plays only where it was recorded.
+                let punch = t.punch.clone().map(|p| Punch {
+                    from: p.from.max(start),
+                    to: p.to.min(end),
+                    ..p
+                });
+                let missed = punch.as_ref().is_some_and(|p| p.from >= p.to);
+                if !missed {
+                    for &track in &tracks {
+                        self.session.clips[track - 1] = Some(number);
+                    }
                 }
+                let what = if punch.is_some() {
+                    format!("Wstawka {number} zapisana")
+                } else {
+                    format!("Podejście {number} zapisane")
+                };
                 self.session.takes.push(Take {
                     number,
                     seconds,
                     tracks,
-                    start: status.take_start.load(Relaxed),
+                    start,
+                    punch,
                 });
                 self.clips_dirty = true;
                 self.take = None;
                 self.message = match self.session.save(self.dir) {
+                    Ok(()) if missed => {
+                        self.dirty = None;
+                        format!(
+                            "Nagrywanie skończyło się przed zakresem - podejście {number} nie gra"
+                        )
+                    }
                     Ok(()) => {
                         self.dirty = None;
-                        format!("Podejście {number} zapisane ({seconds:.1} s)")
+                        format!("{what} ({seconds:.1} s)")
                     }
                     Err(e) => format!("Błąd zapisu sesji: {e}"),
                 };
@@ -374,6 +401,13 @@ impl Gui<'_> {
                 self.message = "Nagrywanie nie ruszyło - spróbuj jeszcze raz".into();
             }
             _ => {}
+        }
+        // A punch-in stops shortly after its range.
+        if let Some(p) = self.take.as_ref().and_then(|t| t.punch.as_ref())
+            && recording
+            && self.control.status.timeline.load(Relaxed) > p.to + self.view.sample_rate as u64 / 2
+        {
+            self.control.send(Command::Stop);
         }
         // New recordings play once the writer has finished their files.
         let written = self.control.status.last_take_written.load(Relaxed);
@@ -436,18 +470,33 @@ impl Gui<'_> {
         if self.recording() || self.take.is_some() {
             self.control.send(Command::Stop);
         } else if (0..TRACKS).any(|k| self.armed[k] && self.view.labels[k].is_some()) {
-            self.control.send(Command::Record);
-            let number = self.control.status.take.load(Relaxed) + 1;
             // The engine records armed tracks that have a source.
-            let tracks = (0..TRACKS)
+            let tracks: Vec<usize> = (0..TRACKS)
                 .filter(|&k| self.armed[k] && self.view.labels[k].is_some())
                 .map(|k| k + 1)
                 .collect();
+            let punch = self.session.punch.active().map(|(from, to)| {
+                // Start a little before the range, so the musician gets into it.
+                let pos = self.control.status.timeline.load(Relaxed);
+                if !self.playing() || pos + engine::CROSSFADE > from {
+                    let pre_roll = PRE_ROLL_S * self.view.sample_rate as u64;
+                    self.control
+                        .send(Command::Locate(from.saturating_sub(pre_roll)));
+                }
+                Punch {
+                    from,
+                    to,
+                    over: tracks.iter().map(|&k| self.session.clips[k - 1]).collect(),
+                }
+            });
+            self.control.send(Command::Record);
+            let number = self.control.status.take.load(Relaxed) + 1;
             self.take = Some(Pending {
                 number,
                 tracks,
                 asked: Instant::now(),
                 started: false,
+                punch,
             });
             self.message.clear();
         } else {
@@ -484,6 +533,81 @@ impl Gui<'_> {
         }
     }
 
+    fn set_punch(&mut self, p: PunchRange) {
+        if self.take.is_some() {
+            self.message = "Zakres wstawki zmienia się po zatrzymaniu nagrywania".into();
+            return;
+        }
+        if self.session.punch != p {
+            self.session.punch = p;
+            self.control.send(Command::Punch(p.active()));
+            self.dirty.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Sets the start (`end` false) or the end of the punch-in range at the position.
+    fn mark_punch(&mut self, end: bool) {
+        let pos = self.control.status.timeline.load(Relaxed);
+        let mut p = self.session.punch;
+        if end {
+            p.to = pos;
+        } else {
+            p.from = pos;
+        }
+        p.on = true;
+        self.set_punch(p);
+    }
+
+    /// The punch-in range: buttons that set its edges, and the switch.
+    fn punch_bar(&mut self, ui: &mut egui::Ui) {
+        let sr = self.view.sample_rate as f64;
+        let p = self.session.punch;
+        ui.horizontal(|ui| {
+            ui.label("Wstawka:");
+            if ui
+                .button("Od tu (I)")
+                .on_hover_text("I: początek zakresu w bieżącym miejscu")
+                .clicked()
+            {
+                self.mark_punch(false);
+            }
+            if ui
+                .button("Do tu (O)")
+                .on_hover_text("O: koniec zakresu w bieżącym miejscu")
+                .clicked()
+            {
+                self.mark_punch(true);
+            }
+            let range = format!(
+                "{} – {}",
+                clock_text(p.from as f64 / sr),
+                clock_text(p.to as f64 / sr)
+            );
+            ui.add_enabled_ui(p.from < p.to, |ui| {
+                let on = p.on && p.from < p.to;
+                let text = RichText::new(range).monospace().color(if on {
+                    Color32::WHITE
+                } else {
+                    Color32::GRAY
+                });
+                if ui
+                    .add(egui::Button::new(text).selected(on))
+                    .on_hover_text(
+                        "Włączona: Nagrywaj zaczyna 2 s przed zakresem, a nowe nagranie \
+                         zastępuje stare tylko w zakresie. Uzbrojone ścieżki słychać na \
+                         żywo w zakresie, a poza nim ich dotychczasowe nagranie.",
+                    )
+                    .clicked()
+                {
+                    self.set_punch(PunchRange { on: !on, ..p });
+                }
+            });
+            if p.from >= p.to && (p.from > 0 || p.to > 0) {
+                ui.label(RichText::new("koniec musi być po początku").weak());
+            }
+        });
+    }
+
     /// The position on the song: drag or click to move there.
     fn timeline_bar(&mut self, ui: &mut egui::Ui) {
         let sr = self.view.sample_rate as f64;
@@ -494,6 +618,19 @@ impl Gui<'_> {
             ui.spacing_mut().slider_width = (ui.available_width() - 160.0).max(200.0);
             let mut v = self.seek.unwrap_or(now);
             let r = ui.add(egui::Slider::new(&mut v, 0.0..=end).show_value(false));
+            // The punch-in range under the handle.
+            let p = self.session.punch;
+            if p.from < p.to {
+                let rail = r.rect.shrink2(Vec2::new(r.rect.height() / 2.0, 0.0));
+                let x = |f: u64| rail.left() + rail.width() * (f as f64 / sr / end) as f32;
+                let band = Rect::from_x_y_ranges(
+                    x(p.from)..=x(p.to).min(rail.right()),
+                    rail.center().y - 3.0..=rail.center().y + 3.0,
+                );
+                let color = if p.on { RED } else { Color32::GRAY };
+                ui.painter()
+                    .rect_filled(band, 2.0, color.gamma_multiply(0.7));
+            }
             ui.label(
                 RichText::new(format!("utwór {}", clock_text(length)))
                     .monospace()
@@ -621,6 +758,7 @@ impl Gui<'_> {
             });
         });
         self.timeline_bar(ui);
+        self.punch_bar(ui);
         ui.horizontal_wrapped(|ui| {
             for n in &self.nodes {
                 net_status(ui, n, self.view.sample_rate);
@@ -836,26 +974,30 @@ impl Gui<'_> {
     /// Which recording a track plays: the current one, older takes, or none.
     fn clip_menu(&mut self, ui: &mut egui::Ui, k: usize) {
         let current = self.session.clip(k).map(|t| t.number);
-        let takes: Vec<(u32, f64, u64)> = self
+        let sr = self.view.sample_rate as f64;
+        let takes: Vec<(u32, String)> = self
             .session
             .track_takes(k)
-            .map(|t| (t.number, t.seconds, t.start))
+            .map(|t| {
+                let at = |f: u64| clock_text(f as f64 / sr);
+                let what = match &t.punch {
+                    Some(p) => format!("wstawka {} – {}", at(p.from), at(p.to)),
+                    None => format!("od {}  ·  {}", at(t.start), clock_text(t.seconds)),
+                };
+                (t.number, what)
+            })
             .collect();
         let (text, color) = match current {
             Some(n) => (format!("nagranie {n}"), GREEN),
             None => ("nagranie –".to_string(), Color32::GRAY),
         };
-        let sr = self.view.sample_rate as f64;
         let mut choice = None;
         ui.add_enabled_ui(!takes.is_empty(), |ui| {
             ui.menu_button(RichText::new(text).small().color(color), |ui| {
                 ui.label(RichText::new("Co gra ta ścieżka:").weak());
-                for &(n, secs, start) in takes.iter().rev() {
-                    let line = format!(
-                        "podejście {n}  ·  od {}  ·  {}",
-                        clock_text(start as f64 / sr),
-                        clock_text(secs)
-                    );
+                for (n, what) in takes.iter().rev() {
+                    let n = *n;
+                    let line = format!("podejście {n}  ·  {what}");
                     if ui.selectable_label(current == Some(n), line).clicked() {
                         choice = Some(Some(n));
                     }
@@ -1158,6 +1300,12 @@ impl eframe::App for Gui<'_> {
             }
             if ctx.input(|i| i.key_pressed(Key::R)) {
                 self.toggle_record();
+            }
+            if ctx.input(|i| i.key_pressed(Key::I)) {
+                self.mark_punch(false);
+            }
+            if ctx.input(|i| i.key_pressed(Key::O)) {
+                self.mark_punch(true);
             }
         }
         // Closing while recording stops the take first and closes once it is saved.

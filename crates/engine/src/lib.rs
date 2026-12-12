@@ -59,6 +59,10 @@ pub enum Command {
     Stop,
     /// Moves the position, frames on the timeline (stops a recording first).
     Locate(u64),
+    /// Punch-in range `from..to` (timeline frames), or `None`. While playing, armed
+    /// tracks with a recording play it outside the range and their input inside it
+    /// (crossfaded at the edges, like the result will sound); they are recorded throughout.
+    Punch(Option<(u64, u64)>),
     /// Mixer settings of a track.
     Strip { track: usize, strip: Strip },
     /// Mixer settings of the master bus.
@@ -76,11 +80,86 @@ pub enum Command {
     Delay(dsp::DelaySettings),
 }
 
-/// A track's recording on the timeline: a mono float WAV file starting at `start` (frames).
-#[derive(Clone, Debug, PartialEq)]
+/// Frames of the crossfade at the edges of a punch-in (centred on the edge).
+pub const CROSSFADE: u64 = 256;
+
+/// A track's recording on the timeline: pieces of mono float WAV files, laid end to end
+/// (a punch-in replaces a range of what lies below it). Silence where no piece plays.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Clip {
+    pub segments: Vec<Segment>,
+}
+
+/// Part of a recording: file `path`, whose first frame lies at `start` on the timeline,
+/// plays in `from..to` (timeline frames; `to` = `u64::MAX`: to its end). Edges that meet
+/// another segment are crossfaded over [`CROSSFADE`] frames, using the file around them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Segment {
     pub path: PathBuf,
     pub start: u64,
+    pub from: u64,
+    pub to: u64,
+}
+
+impl Clip {
+    /// A whole file starting at `start`.
+    pub fn whole(path: PathBuf, start: u64) -> Clip {
+        Clip {
+            segments: vec![Segment {
+                path,
+                start,
+                from: 0,
+                to: u64::MAX,
+            }],
+        }
+    }
+
+    /// Lays file `path` (starting at `start`) over this clip in `from..to`: a punch-in.
+    pub fn overlay(&mut self, path: PathBuf, start: u64, from: u64, to: u64) {
+        if from >= to {
+            return;
+        }
+        let mut out = Vec::with_capacity(self.segments.len() + 2);
+        for s in self.segments.drain(..) {
+            if s.from < from {
+                out.push(Segment {
+                    to: s.to.min(from),
+                    ..s.clone()
+                });
+            }
+            if s.to > to {
+                out.push(Segment {
+                    from: s.from.max(to),
+                    ..s
+                });
+            }
+        }
+        out.push(Segment {
+            path,
+            start,
+            from,
+            to,
+        });
+        out.sort_by_key(|s| s.from);
+        self.segments = out;
+    }
+}
+
+/// Gain of a segment playing in `from..to` at timeline frame `pos`: equal-power fades
+/// over [`CROSSFADE`] frames centred on the edges (none at 0 and at `u64::MAX`).
+pub fn segment_gain(pos: u64, from: u64, to: u64) -> f32 {
+    let half = (CROSSFADE / 2) as f64;
+    let ramp = |edge: u64| ((pos as f64 - edge as f64 + half) / CROSSFADE as f64).clamp(0.0, 1.0);
+    let fade_in = if from == 0 { 1.0 } else { ramp(from) };
+    let fade_out = if to == u64::MAX { 0.0 } else { ramp(to) };
+    if fade_in <= 0.0 || fade_out >= 1.0 {
+        return 0.0;
+    }
+    if fade_in >= 1.0 && fade_out <= 0.0 {
+        return 1.0;
+    }
+    let x = std::f64::consts::FRAC_PI_2;
+    ((fade_in * x).sin() * (fade_out * x).cos()) as f32
 }
 
 /// Playback state shared by the engine, the reader and the UI (see [`Reader`]).

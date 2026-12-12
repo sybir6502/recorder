@@ -83,6 +83,12 @@ Okno:
   sieciowych i ostrzeżenia. Nagrywaj w stopie zaczyna od bieżącego miejsca i od razu
   odtwarza to, co już nagrane - tak się dogrywa kolejne ścieżki. Ścieżka z nagraniem
   gra je, uzbrojona słychać na żywo.
+- **Wstawka** (punch-in): „Od tu” (I) i „Do tu” (O) ustawiają zakres w bieżącym miejscu,
+  przycisk z czasami go włącza i wyłącza (zakres widać na osi czasu na czerwono).
+  Nagrywaj zaczyna wtedy 2 s przed zakresem i kończy 0,5 s po nim; uzbrojone ścieżki
+  słychać na żywo tylko w zakresie, a poza nim ich dotychczasowe nagranie. Nowe nagranie
+  zastępuje stare tylko w zakresie, z płynnym przejściem na granicach. Wybór starszego
+  podejścia w menu ścieżki cofa wstawkę.
 - **Konsola**: pasek na ścieżkę:
   - pod nazwą bieżące nagranie ścieżki („nagranie 3”); kliknięcie pozwala wybrać
     starsze podejście albo „bez nagrania”;
