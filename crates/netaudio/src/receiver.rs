@@ -134,6 +134,10 @@ pub struct Receiver {
     peak_left: f64,
     /// Largest `end - arrival time` (in frames) among packets pushed since the last block.
     arrival_max: f64,
+    /// Seconds left in which the read position is still provisional (set by `sync_to`):
+    /// measured fills above the target move it forward, so that it ends up where the
+    /// peak fill - what the rate loop holds - equals the target.
+    align_left: f64,
     integ: f64,
     ratio: f64,
     kp: f64,
@@ -168,6 +172,7 @@ impl Receiver {
             peak_prev: f64::MIN,
             peak_left: PEAK_WINDOW,
             arrival_max: f64::MIN,
+            align_left: 0.0,
             integ: 0.0,
             ratio: 1.0,
             kp: 2.0 * DAMPING * wn / fs,
@@ -202,7 +207,10 @@ impl Receiver {
         self.ring.fill(0.0);
     }
 
-    /// Restarts playback so that the buffer holds exactly the target, ending at `end`.
+    /// Restarts playback at the target behind `end`. The position is provisional: the rest
+    /// of the sender's block may still arrive (possibly after the next audio block) and
+    /// that block starts later, so `process` moves it forward to where the peak fill
+    /// measured over one window equals the target.
     fn sync_to(&mut self, end: u64) {
         self.newest = end;
         self.pos_i = end.saturating_sub(HALF as u64 + self.cfg.target_frames as u64);
@@ -212,6 +220,7 @@ impl Receiver {
         self.peak_prev = f64::MIN;
         self.peak_left = PEAK_WINDOW;
         self.arrival_max = f64::MIN;
+        self.align_left = PEAK_WINDOW;
     }
 
     /// Takes one decoded packet. Audio-thread safe.
@@ -314,9 +323,23 @@ impl Receiver {
             // was at that moment.
             let pos = self.pos_i as f64 + self.pos_f;
             let m = self.arrival_max + now * fs * 1e-9 - pos - HALF as f64;
-            self.peak_cur = self.peak_cur.max(m);
+            if self.align_left > 0.0 {
+                // Place playback so that the peak fill is exactly the target. It only
+                // moves forward, over frames not played yet or just played once.
+                let shift = (m - target).max(0.0);
+                let old_horizon = self.horizon();
+                let adv = self.pos_f + shift;
+                let whole = adv.floor();
+                self.pos_f = adv - whole;
+                self.pos_i += whole as u64;
+                self.clear_between(old_horizon, self.horizon());
+                self.peak_cur = self.peak_cur.max(m - shift);
+            } else {
+                self.peak_cur = self.peak_cur.max(m);
+            }
             self.arrival_max = f64::MIN;
         }
+        self.align_left -= dt;
         self.peak_left -= dt;
         if self.peak_left <= 0.0 {
             self.peak_prev = self.peak_cur;

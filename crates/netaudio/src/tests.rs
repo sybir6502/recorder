@@ -45,6 +45,10 @@ struct Net {
     start: u64,
     /// Receiver callbacks wake up late by up to this many seconds (uniform).
     wakeup_jitter: f64,
+    /// Sender block (one callback), the largest packet it is split into, receiver block.
+    send_block: usize,
+    packet: usize,
+    recv_block: usize,
 }
 
 impl Default for Net {
@@ -58,6 +62,9 @@ impl Default for Net {
             stream: 7,
             start: 1_000_000,
             wakeup_jitter: 0.0,
+            send_block: BLOCK,
+            packet: BLOCK,
+            recv_block: BLOCK,
         }
     }
 }
@@ -102,32 +109,40 @@ fn simulate(net: Net, target: u32, warmup_s: f64) -> Run {
     let mut rng = Rng(0x1234_5678_9abc_def1);
     // Packets: (arrival time, chunk).
     let sender_rate = FS as f64 * (1.0 + net.drift);
-    let blocks = (net.seconds * sender_rate / BLOCK as f64) as usize;
-    let mut packets: Vec<(f64, AudioChunk)> = Vec::with_capacity(blocks);
+    let blocks = (net.seconds * sender_rate / net.send_block as f64) as usize;
+    let mut packets: Vec<(f64, AudioChunk)> = Vec::new();
+    let mut seq = 0;
     for m in 0..blocks {
-        if rng.next() < net.loss {
-            continue;
+        // A block is sent when its callback ends; all its packets leave together.
+        let ready = (m + 1) as f64 * net.send_block as f64 / sender_rate;
+        let mut f0 = 0;
+        while f0 < net.send_block {
+            let len = net.packet.min(net.send_block - f0);
+            seq += 1;
+            if rng.next() >= net.loss {
+                let arrival = ready + net.delay + rng.next() * net.jitter;
+                let ts = net.start + (m * net.send_block + f0) as u64;
+                let mut c = chunk(net.stream, seq, ts, len, 2);
+                c.arrival_ns = (arrival * 1e9) as u64;
+                packets.push((arrival, c));
+            }
+            f0 += len;
         }
-        let ready = (m + 1) as f64 * BLOCK as f64 / sender_rate;
-        let arrival = ready + net.delay + rng.next() * net.jitter;
-        let ts = net.start + (m * BLOCK) as u64;
-        let mut c = chunk(net.stream, m as u32, ts, BLOCK, 2);
-        c.arrival_ns = (arrival * 1e9) as u64;
-        packets.push((arrival, c));
     }
     packets.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let mut l = vec![0.0f32; BLOCK];
-    let mut r = vec![0.0f32; BLOCK];
+    let block = net.recv_block;
+    let mut l = vec![0.0f32; block];
+    let mut r = vec![0.0f32; block];
     let mut next = 0;
     let mut worst_err = 0.0f32;
     let mut underruns_after_warmup = 0;
     let mut ratios = Vec::new();
     let mut fills = Vec::new();
-    let out_blocks = (net.seconds * FS as f64 / BLOCK as f64) as usize;
+    let out_blocks = (net.seconds * FS as f64 / block as f64) as usize;
     for k in 0..out_blocks {
         // The audio clock runs at `now`; the callback may wake up (and read the time) later.
-        let now = (k * BLOCK) as f64 / FS as f64;
+        let now = (k * block) as f64 / FS as f64;
         let woke = now + rng.next() * net.wakeup_jitter;
         let warm = now >= warmup_s;
         let before = stats
@@ -140,7 +155,7 @@ fn simulate(net: Net, target: u32, warmup_s: f64) -> Run {
                 next += 1;
             }
             let mut outs: [&mut [f32]; 2] = [&mut l, &mut r];
-            playout = rx.process(&mut outs, BLOCK, (woke * 1e9) as u64);
+            playout = rx.process(&mut outs, block, (woke * 1e9) as u64);
         });
         if warm {
             let after = stats
@@ -148,7 +163,7 @@ fn simulate(net: Net, target: u32, warmup_s: f64) -> Run {
                 .load(std::sync::atomic::Ordering::Relaxed);
             underruns_after_warmup += after - before;
             if let Some(p) = playout {
-                for i in 0..BLOCK {
+                for i in 0..block {
                     let pos = p.pos + i as f64 * p.ratio;
                     worst_err = worst_err.max((l[i] - signal(0, pos)).abs());
                     worst_err = worst_err.max((r[i] - signal(1, pos)).abs());
@@ -273,17 +288,30 @@ fn starts_over_on_a_new_stream_or_clock_jump() {
     let stats = Arc::new(Stats::default());
     let mut rx = Receiver::new(ReceiverConfig::new(1, FS, 128), stats.clone());
     let mut out = vec![0.0f32; BLOCK];
+    // Each packet arrives right at the start of a block.
+    let mut t = 0u64;
     let mut play = |rx: &mut Receiver, c: &AudioChunk| {
+        t += (BLOCK as u64 * 1_000_000_000) / FS as u64;
+        let mut c = *c;
+        c.arrival_ns = t;
         assert_no_alloc(|| {
-            rx.push(c);
-            rx.process(&mut [&mut out[..]], BLOCK, 0)
+            rx.push(&c);
+            rx.process(&mut [&mut out[..]], BLOCK, t)
         })
     };
     let p = play(&mut rx, &chunk(1, 0, 10_000, BLOCK, 1)).unwrap();
-    assert_eq!(p.pos, (10_000 + BLOCK - 128 - interp::HALF) as f64);
+    assert!(
+        (p.pos - (10_000 + BLOCK - 128 - interp::HALF) as f64).abs() < 1e-3,
+        "{}",
+        p.pos
+    );
     // Far ahead: resync to it.
     let p = play(&mut rx, &chunk(1, 1, 900_000, BLOCK, 1)).unwrap();
-    assert_eq!(p.pos, (900_000 + BLOCK - 128 - interp::HALF) as f64);
+    assert!(
+        (p.pos - (900_000 + BLOCK - 128 - interp::HALF) as f64).abs() < 1e-3,
+        "{}",
+        p.pos
+    );
     assert_eq!(stats.snapshot().resyncs, 1);
     // A new stream starts from scratch even with an older clock.
     let p = play(&mut rx, &chunk(2, 0, 50, BLOCK, 1)).unwrap();
@@ -417,4 +445,42 @@ fn skipped_cycles_advance_playback() {
     assert_no_alloc(|| rx.skip(3 * BLOCK as u64));
     let b = rx.process(&mut [&mut out[..]], BLOCK, 0).unwrap();
     assert_eq!(b.pos - a.pos, (4 * BLOCK) as f64);
+}
+
+/// Large blocks split into several packets, at every phase between the sender's and
+/// the receiver's callbacks: the start must not leave an offset the slow rate loop
+/// would need many seconds to remove (it used to sit at the ppm limit).
+#[test]
+fn large_blocks_lock_at_any_phase() {
+    for (blk, target) in [(128usize, 480u32), (1024, 2400)] {
+        for phase in [0.0, 0.25, 0.5, 0.75, 0.99] {
+            let run = simulate(
+                Net {
+                    send_block: blk,
+                    packet: 170.min(blk),
+                    recv_block: blk,
+                    jitter: 0.0002,
+                    delay: 0.0001 + phase * blk as f64 / FS as f64,
+                    seconds: 10.0,
+                    ..Net::default()
+                },
+                target,
+                2.0,
+            );
+            let s = run.stats.snapshot();
+            let (lo, hi) = range(&run.ratios);
+            let (flo, fhi) = range(&run.fills);
+            let ctx = format!("block {blk}, phase {phase}");
+            assert_eq!(run.underruns_after_warmup, 0, "{ctx}");
+            assert_eq!((s.late, s.resyncs), (0, 0), "{ctx}");
+            assert!(
+                lo > 1.0 - 50e-6 && hi < 1.0 + 50e-6,
+                "{ctx}: ratio {lo}..{hi}"
+            );
+            assert!(
+                flo >= target as f64 - 10.0 && fhi <= target as f64 + 10.0,
+                "{ctx}: fill {flo}..{fhi}"
+            );
+        }
+    }
 }
