@@ -177,12 +177,12 @@ pub fn encode_audio(h: &AudioHeader, samples: &[f32], buf: &mut [u8]) -> Option<
     let out = &mut buf[AUDIO_HEADER_LEN..len];
     match h.format {
         SampleFormat::F32 => {
-            for (d, s) in out.chunks_exact_mut(4).zip(samples) {
-                d.copy_from_slice(&s.to_le_bytes());
+            for (d, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(samples) {
+                *d = s.to_le_bytes();
             }
         }
         SampleFormat::S24 => {
-            for (d, s) in out.chunks_exact_mut(3).zip(samples) {
+            for (d, s) in out.as_chunks_mut::<3>().0.iter_mut().zip(samples) {
                 let v = (s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
                 d.copy_from_slice(&v.to_le_bytes()[..3]);
             }
@@ -255,15 +255,22 @@ pub fn decode(b: &[u8], chunk: &mut AudioChunk) -> Result<Decoded, DecodeError> 
             }
             match format {
                 SampleFormat::F32 => {
-                    for (d, s) in chunk.samples[..n].iter_mut().zip(payload.chunks_exact(4)) {
-                        let v = f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                    for (d, s) in chunk.samples[..n]
+                        .iter_mut()
+                        .zip(payload.as_chunks::<4>().0)
+                    {
+                        let v = f32::from_le_bytes(*s);
                         // NaN/inf from the network must not reach the mixer.
                         *d = if v.is_finite() { v } else { 0.0 };
                     }
                 }
                 SampleFormat::S24 => {
-                    for (d, s) in chunk.samples[..n].iter_mut().zip(payload.chunks_exact(3)) {
-                        let v = i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8;
+                    for (d, s) in chunk.samples[..n]
+                        .iter_mut()
+                        .zip(payload.as_chunks::<3>().0)
+                    {
+                        let [b0, b1, b2] = *s;
+                        let v = i32::from_le_bytes([0, b0, b1, b2]) >> 8;
                         *d = v as f32 / 8_388_607.0;
                     }
                 }
