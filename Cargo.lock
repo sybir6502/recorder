@@ -190,6 +190,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsp"
+version = "0.1.0"
+dependencies = [
+ "assert_no_alloc",
+]
+
+[[package]]
 name = "engine"
 version = "0.1.0"
 dependencies = [

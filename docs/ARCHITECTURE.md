@@ -88,7 +88,7 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
 |---|---|---|
 | `crates/netaudio` | protokół: pakiety, nadajnik, odbiornik z buforem i dopasowaniem zegara, historia odtwarzania; bez JACK | etap 1 |
 | `crates/lanbridge` | mostek JACK ↔ sieć: dowolny program jako węzeł | etap 1 |
-| `crates/dsp` | korektor, efekty, bramka (przeniesiona z loopera) | planowany |
+| `crates/dsp` | korektor, limiter, rampy, bramka (z loopera), później efekty; bez JACK | etap 3 |
 | `crates/engine` | ścieżki, magnetofon, mikser, odsłuchy, transport; bez JACK, testy offline | etap 2 |
 | `crates/recorder` | aplikacja: JACK, odbiorniki sieciowe, sesje, sterowanie (terminal; później GUI egui) | etap 2 |
 
@@ -119,7 +119,18 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
    ✅ 2a i 2b: sprawdzone w pętli lokalnej (ton przez `lanbridge` → port 9501 → ścieżka 3:
    plik WAV bez luk i przesunięcia na starcie).
    Do zrobienia: nagranie kilku węzłów naraz w LAN.
-3. Mikser z korektorem, GUI.
+3. Mikser z korektorem, GUI. Decyzje: interfejs tylko okienkowy (egui, jak w looperze) -
+   zastępuje terminalowy; ekran to konsola 16 pasków (suwak, panorama, mute/solo, wskaźnik)
+   i panel korektora wybranej ścieżki z wykresem charakterystyki.
+   - 3a. `dsp`: filtry biquad (RBJ), korektor ścieżki (filtr górnoprzepustowy, 10 pasm
+     graficznych, 4 parametryczne, dolnoprzepustowy) z płynną zmianą nastaw i wykresem
+     charakterystyki, rampy wzmocnienia, panorama, limiter z wyprzedzeniem, bramka (z loopera).
+     ✅ 16 pełnych korektorów to ok. 6% jednego rdzenia (ThinkPad X270). Looper może
+     przejść na `dsp::gate` (API bez zmian poza `db_to_level` → `dsp::db_to_gain`).
+   - 3b. `engine`: pasek kanałowy (wzmocnienie wejściowe, faza, korektor, suwak, panorama,
+     mute/solo), szyna główna (korektor, suwak, limiter), wskaźniki po suwaku; miks zapisany
+     w sesji.
+   - 3c. `recorder`: GUI - transport, uzbrajanie, konsola, panel korektora, stan sieci.
 4. Miksy odsłuchowe do muzyków, przyciszenia, suwaki „miks”/„ja” w mostku.
 5. Biblioteka efektów (od razu dostępna w looperze).
 6. Integracja z looperem (tempo i transport z recordera, pętle na osobnych ścieżkach).
