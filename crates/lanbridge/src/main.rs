@@ -1,18 +1,24 @@
 //! lanbridge: a JACK client that sends its input ports to another machine and plays a
 //! stream received from the network on its output ports. Makes any program a node of a
 //! LAN session (connect it in qpwgraph).
+//!
+//! As a recorder's node it introduces itself by name and the musician sets their monitor:
+//! "mix" (what the recorder sends) and "me" (their own inputs, heard locally without the
+//! network delay), and can turn down single tracks of the mix (sent to the recorder).
+
+mod gui;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use netaudio::net::now_ns;
 use netaudio::{
-    PlayoutHistory, Receiver, ReceiverConfig, SampleFormat, SenderConfig, Stats, StatsSnapshot,
-    UNKNOWN,
+    Hello, MAX_TRACKS, Name, PlayoutHistory, Receiver, ReceiverConfig, SampleFormat, SenderConfig,
+    Stats, StatsSnapshot, UNKNOWN,
 };
 
 // In debug builds any allocation inside the audio callback aborts the program.
@@ -26,9 +32,10 @@ const MAX_PORTS: usize = 16;
 #[derive(Parser)]
 #[command(version, about = "Mostek JACK ↔ sieć LAN (protokół netaudio)")]
 struct Args {
-    /// Nazwa klienta JACK.
-    #[arg(long, default_value = "lanbridge")]
-    name: String,
+    /// Twoja nazwa w recorderze i nazwa klienta JACK (domyślnie nazwa komputera;
+    /// klient JACK nazywa się wtedy lanbridge).
+    #[arg(long)]
+    name: Option<String>,
     /// Wysyłaj wejścia na ten adres (host:port). Bez tego mostek tylko odbiera.
     #[arg(long)]
     send: Option<String>,
@@ -55,9 +62,86 @@ struct Args {
     /// Nie łącz portów ze sprzętem automatycznie.
     #[arg(long)]
     no_connect: bool,
-    /// Nie wypisuj statystyk co sekundę.
+    /// Bez okna: stan wypisywany w terminalu co sekundę.
+    #[arg(long)]
+    no_gui: bool,
+    /// Bez okna i bez wypisywania stanu.
     #[arg(long)]
     quiet: bool,
+}
+
+/// Monitor levels the window sets and the audio thread reads (f32 bits), and meters the
+/// audio thread fills (peaks since the last read).
+pub struct Monitor {
+    pub mix_gain: AtomicU32,
+    pub self_gain: AtomicU32,
+    pub mix_peak: AtomicU32,
+    pub self_peak: AtomicU32,
+}
+
+impl Monitor {
+    fn new() -> Monitor {
+        Monitor {
+            mix_gain: AtomicU32::new(1f32.to_bits()),
+            self_gain: AtomicU32::new(1f32.to_bits()),
+            mix_peak: AtomicU32::new(0),
+            self_peak: AtomicU32::new(0),
+        }
+    }
+
+    pub fn set(a: &AtomicU32, v: f32) {
+        a.store(v.to_bits(), Relaxed);
+    }
+
+    fn get(a: &AtomicU32) -> f32 {
+        f32::from_bits(a.load(Relaxed))
+    }
+
+    pub fn take_peak(a: &AtomicU32) -> f32 {
+        f32::from_bits(a.swap(0, Relaxed))
+    }
+
+    fn note_peak(a: &AtomicU32, v: f32) {
+        a.fetch_max(v.to_bits(), Relaxed);
+    }
+}
+
+/// Introduces this node to the recorder: name and track cuts, once a second and at once
+/// after a change.
+pub struct Introducer {
+    socket: UdpSocket,
+    dest: Option<SocketAddr>,
+    stream: u32,
+    seq: u32,
+    pub hello: Hello,
+    last: Option<Instant>,
+}
+
+impl Introducer {
+    pub fn tick(&mut self, changed: bool) {
+        let due = self
+            .last
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+        let Some(dest) = self.dest else {
+            return;
+        };
+        if !(changed || due) {
+            return;
+        }
+        self.last = Some(Instant::now());
+        self.seq = self.seq.wrapping_add(1);
+        let mut buf = [0u8; netaudio::packet::MAX_DATAGRAM];
+        let n = netaudio::encode_hello(self.stream, self.seq, &self.hello, &mut buf);
+        let _ = self.socket.send_to(&buf[..n], dest);
+    }
+}
+
+fn host_name() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "muzyk".into())
 }
 
 struct Notifications {
@@ -92,7 +176,9 @@ fn main() -> Result<()> {
     };
     let sending = dest.is_some() && args.inputs > 0;
 
-    let (client, _) = jack::Client::new(&args.name, jack::ClientOptions::NO_START_SERVER).context(
+    let node_name = args.name.clone().unwrap_or_else(host_name);
+    let jack_name = args.name.clone().unwrap_or_else(|| "lanbridge".into());
+    let (client, _) = jack::Client::new(&jack_name, jack::ClientOptions::NO_START_SERVER).context(
         "nie można połączyć się z serwerem JACK/PipeWire (spróbuj: pw-jack lanbridge ...)",
     )?;
     let sample_rate = client.sample_rate();
@@ -142,10 +228,26 @@ fn main() -> Result<()> {
         }
         _ => None,
     };
-    // The receive thread also answers pings and takes pongs to our own.
+    let introducer = Introducer {
+        socket: socket.try_clone()?,
+        dest: dest.filter(|_| sending),
+        stream,
+        seq: 0,
+        hello: Hello {
+            name: Name::new(&node_name),
+            count: 0,
+            cuts: [0; MAX_TRACKS],
+        },
+        last: None,
+    };
+    // The receive thread also answers pings, takes pongs to our own and the recorder's
+    // track list.
+    let (messages_in, messages) = rtrb::RingBuffer::new(16);
     let (mut incoming, rworker) =
         netaudio::receiver_link(socket, sending.then_some(stream), rx_stats.clone());
-    let (handle, rt) = rworker.spawn_realtime(stop.clone(), net_prio)?;
+    let (handle, rt) = rworker
+        .with_messages(messages_in)
+        .spawn_realtime(stop.clone(), net_prio)?;
     threads.push(handle);
     rt_outcomes.push(rt);
 
@@ -161,6 +263,10 @@ fn main() -> Result<()> {
     // xruns, so lost cycles become gaps in the stream instead of shifting its clock.
     let mut clock: u64 = 0;
     let mut last: Option<(u32, u64)> = None; // frame time and length of the previous cycle
+    let monitor = Arc::new(Monitor::new());
+    let rt_monitor = monitor.clone();
+    // Gains used at the end of the last block (they glide across a block).
+    let (mut mix_was, mut self_was) = (1.0f32, 1.0f32);
 
     let process = jack::contrib::ClosureProcessHandler::new(
         move |_: &jack::Client, ps: &jack::ProcessScope| {
@@ -190,6 +296,29 @@ fn main() -> Result<()> {
                 } else {
                     None
                 };
+                // Monitor: the received mix and our own inputs, each at its level.
+                let m = &rt_monitor;
+                let (mix_to, self_to) = (Monitor::get(&m.mix_gain), Monitor::get(&m.self_gain));
+                let n_in = if sending { args.inputs } else { 0 };
+                let step = |from: f32, to: f32, k: usize| {
+                    from + (to - from) * (k + 1) as f32 / frames as f32
+                };
+                let (mut mix_peak, mut self_peak) = (0.0f32, 0.0f32);
+                for (c, out) in outs[..n_out].iter_mut().enumerate() {
+                    let own = (n_in > 0).then(|| ins[c % n_in]);
+                    for (k, y) in out[..frames].iter_mut().enumerate() {
+                        let x = *y * step(mix_was, mix_to, k);
+                        mix_peak = mix_peak.max(x.abs());
+                        let me = own
+                            .and_then(|i| i.get(k))
+                            .map_or(0.0, |v| v * step(self_was, self_to, k));
+                        self_peak = self_peak.max(me.abs());
+                        *y = x + me;
+                    }
+                }
+                Monitor::note_peak(&m.mix_peak, mix_peak);
+                Monitor::note_peak(&m.self_peak, self_peak);
+                (mix_was, self_was) = (mix_to, self_to);
                 history.record(clock, playout);
                 if let Some(q) = queue.as_mut() {
                     let heard = if playout.is_some() {
@@ -215,9 +344,77 @@ fn main() -> Result<()> {
         connect_hardware(active.as_client(), &in_names, &out_names);
     }
 
-    println!("lanbridge: {sample_rate} Hz, strumień {stream:08x}");
-    match dest {
-        Some(d) if sending => println!("  wysyłam {} kanałów ({:?}) do {d}", args.inputs, format),
+    let rt_warning = rt_outcomes.iter().find_map(|r| r.as_ref().err()).cloned();
+    let mut every_second = || {
+        if args.latency.is_none() {
+            latency.store(
+                jack_round_trip(active.as_client(), &in_names, &out_names) as u64,
+                Relaxed,
+            );
+        }
+    };
+    if args.no_gui || args.quiet {
+        terminal(TerminalArgs {
+            args: &args,
+            sample_rate,
+            stream,
+            format,
+            dest: dest.filter(|_| sending),
+            rt_outcomes: &rt_outcomes,
+            rx_stats: &rx_stats,
+            tx_stats: &tx_stats,
+            xruns: &xruns,
+            introducer,
+            every_second: &mut every_second,
+        });
+    } else {
+        gui::run(gui::Ui {
+            node_name,
+            sample_rate,
+            sending_to: dest.filter(|_| sending),
+            listen: args.listen,
+            rx: rx_stats.clone(),
+            tx: tx_stats.clone(),
+            monitor: monitor.clone(),
+            introducer,
+            messages,
+            rt_warning,
+            xruns: xruns.clone(),
+            every_second: &mut every_second,
+        })?;
+    }
+
+    stop.store(true, Relaxed);
+    drop(active);
+    for t in threads {
+        let _ = t.join();
+    }
+    Ok(())
+}
+
+struct TerminalArgs<'a> {
+    args: &'a Args,
+    sample_rate: u32,
+    stream: u32,
+    format: SampleFormat,
+    dest: Option<SocketAddr>,
+    rt_outcomes: &'a [Result<netaudio::Realtime, String>],
+    rx_stats: &'a Stats,
+    tx_stats: &'a Stats,
+    xruns: &'a AtomicU64,
+    introducer: Introducer,
+    every_second: &'a mut dyn FnMut(),
+}
+
+/// Without a window: prints the setup and a status line every second until Ctrl+C.
+fn terminal(t: TerminalArgs) {
+    let (args, sample_rate, stream, format) = (t.args, t.sample_rate, t.stream, t.format);
+    println!(
+        "lanbridge: {sample_rate} Hz, strumień {stream:08x}, nazwa {}",
+        t.introducer.hello.name.as_str()
+    );
+    match t.dest {
+        Some(d) => println!("  wysyłam {} kanałów ({:?}) do {d}", args.inputs, format),
         _ => println!("  nie wysyłam (brak --send)"),
     }
     if args.outputs > 0 {
@@ -226,9 +423,9 @@ fn main() -> Result<()> {
             args.listen, args.outputs, args.buffer_ms
         );
     }
-    match rt_outcomes.iter().find_map(|r| r.as_ref().err()) {
+    match t.rt_outcomes.iter().find_map(|r| r.as_ref().err()) {
         None => {
-            let how = match rt_outcomes.first() {
+            let how = match t.rt_outcomes.first() {
                 Some(Ok(netaudio::Realtime::RtKit(p))) => format!("{p}, przez rtkit"),
                 Some(Ok(netaudio::Realtime::Direct(p))) => p.to_string(),
                 _ => String::new(),
@@ -246,34 +443,24 @@ fn main() -> Result<()> {
     println!("  Ctrl+C kończy.");
 
     install_signal_handlers();
-    let mut prev_rx = rx_stats.snapshot();
-    let mut prev_tx = tx_stats.snapshot();
+    let mut introducer = t.introducer;
+    let mut prev_rx = t.rx_stats.snapshot();
+    let mut prev_tx = t.tx_stats.snapshot();
     while !INTERRUPTED.load(Relaxed) {
         std::thread::sleep(Duration::from_secs(1));
-        if args.latency.is_none() {
-            latency.store(
-                jack_round_trip(active.as_client(), &in_names, &out_names) as u64,
-                Relaxed,
-            );
-        }
-        let rx = rx_stats.snapshot();
-        let tx = tx_stats.snapshot();
+        (t.every_second)();
+        introducer.tick(false);
+        let rx = t.rx_stats.snapshot();
+        let tx = t.tx_stats.snapshot();
         if !args.quiet {
             println!(
                 "{}",
-                status_line(&rx, &prev_rx, &tx, &prev_tx, sample_rate, &xruns)
+                status_line(&rx, &prev_rx, &tx, &prev_tx, sample_rate, t.xruns)
             );
         }
         prev_rx = rx;
         prev_tx = tx;
     }
-
-    stop.store(true, Relaxed);
-    drop(active);
-    for t in threads {
-        let _ = t.join();
-    }
-    Ok(())
 }
 
 fn status_line(

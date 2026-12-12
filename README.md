@@ -39,9 +39,16 @@ Bufor odbioru mostek dobiera sam do kwantu JACK obu stron (także gdy PipeWire z
 w trakcie). Opcje: `--listen 0.0.0.0:9500` (adres odbioru), `--outputs 2`, `--buffer-ms 2`
 (zapas na wahania sieci; na Wi-Fi 20-30), `--format f32|s24`,
 `--latency <próbki>` (opóźnienie wejście+wyjście do pola `heard`; domyślnie wg JACK),
-`--name`, `--no-connect`, `--quiet`.
+`--name <nazwa muzyka>` (domyślnie nazwa komputera), `--no-connect`, `--no-gui`, `--quiet`.
 
-Co sekundę mostek wypisuje: pakiety/s i pasmo, wypełnienie bufora i jego cel, różnicę
+Mostek otwiera okno: na górze stan połączenia, po lewej dwa suwaki - „Miks” (to, co
+przysyła drugi komputer albo recorder) i „Ja” (własne wejścia od razu na wyjście, bez
+opóźnienia sieci; 0 dB = słyszysz siebie). Gdy mostek gra z recorderem, po prawej jest
+lista ścieżek z Twojego miksu odsłuchowego: każdą możesz przyciszyć (do -30 dB) albo
+wyłączyć, „Wszystko jak u realizatora” cofa zmiany. Własne ścieżki są wyszarzone - te
+słyszysz suwakiem „Ja”.
+
+Bez ekranu (`--no-gui`) mostek co sekundę wypisuje w terminalu: pakiety/s i pasmo, wypełnienie bufora i jego cel, różnicę
 zegarów kart (ppm), zgubione i spóźnione pakiety, braki ramek, ramki ukryte (zgubione
 fragmenty są zastępowane powtórzeniem dźwięku sprzed luki, bez trzasków), ponowne
 synchronizacje, RTT i xruny. Przez pierwsze 0,25 s po przyjściu strumienia wyjście jest wyciszone (ustawianie
@@ -95,6 +102,9 @@ gotowe do otwarcia w DAW). Nagrania są „suche” (przed miksem) i wyrównane 
 Wyjścia `out_L`/`out_R` niosą miks i są podłączone do karty.
 Każdy muzyk dostaje z powrotem swój miks odsłuchowy: miks główny bez własnych ścieżek
 (siebie słyszy lokalnie). Przychodzi sam na wyjścia jego `lanbridge`, nic nie trzeba
-ustawiać. Jego nagranie ląduje tam, gdzie grał względem tego, co słyszał, bez względu na
+ustawiać. Realizator poprawia go w konsoli: przełącznik „Odsłuch: <muzyk>” nad paskami
+pokazuje suwaki jako wysyłki do miksu tego muzyka (dwuklik wraca do domyślnej, „Jak miks
+główny” cofa wszystkie), a pod suwakiem widać przyciszenia ustawione przez muzyka.
+Ustawienia odsłuchów zapisują się w sesji. Jego nagranie ląduje tam, gdzie grał względem tego, co słyszał, bez względu na
 opóźnienie sieci.
 Opcje: `--name`, `--no-connect`.

@@ -122,6 +122,8 @@ struct Gui<'a> {
     take: Option<Pending>,
     message: String,
     selected: Selected,
+    /// The console shows the sends to this musician's monitor mix (`None`: main mix).
+    monitor_view: Option<usize>,
     /// Unsaved mixer changes, since.
     dirty: Option<Instant>,
     last_latency: Instant,
@@ -187,6 +189,7 @@ pub fn run(
                 take: None,
                 message,
                 selected: Selected::Track(0),
+                monitor_view: None,
                 dirty: None,
                 last_latency: Instant::now() - Duration::from_secs(10),
                 last_frame: Instant::now(),
@@ -490,7 +493,57 @@ impl Gui<'_> {
         });
     }
 
+    /// Name of node `i` for the user: its own, or its port until it says.
+    fn node_name(&self, i: usize) -> String {
+        self.nodes[i]
+            .hello
+            .map(|h| h.name.as_str().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!(":{}", self.nodes[i].link.port))
+    }
+
+    fn console_switch(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Konsola:");
+            if ui
+                .selectable_label(self.monitor_view.is_none(), "Miks główny")
+                .clicked()
+            {
+                self.monitor_view = None;
+            }
+            for i in 0..self.nodes.len().min(engine::MONITORS) {
+                let text = format!("Odsłuch: {}", self.node_name(i));
+                if ui
+                    .selectable_label(self.monitor_view == Some(i), text)
+                    .on_hover_text(
+                        "Suwaki ustawiają, ile każdej ścieżki słyszy ten muzyk (względem \
+                         suwaka głównego). Jego własne ścieżki są domyślnie wyłączone.",
+                    )
+                    .clicked()
+                {
+                    self.monitor_view = Some(i);
+                }
+            }
+            if let Some(m) = self.monitor_view {
+                ui.add_space(12.0);
+                if ui
+                    .button("Jak miks główny")
+                    .on_hover_text("Cofnij wszystkie korekty tego odsłuchu")
+                    .clicked()
+                {
+                    for t in 0..TRACKS {
+                        self.session.set_send_db(m, t, None);
+                    }
+                    self.send_monitor(m);
+                    self.dirty.get_or_insert_with(Instant::now);
+                }
+            }
+        });
+        ui.separator();
+    }
+
     fn console(&mut self, ui: &mut egui::Ui) {
+        self.console_switch(ui);
         egui::ScrollArea::horizontal()
             .auto_shrink(false)
             .show(ui, |ui| {
@@ -505,6 +558,7 @@ impl Gui<'_> {
 
     fn strip(&mut self, ui: &mut egui::Ui, k: usize) {
         let label = self.track_label(k);
+        let mut send_change: Option<Option<f32>> = None;
         let mut s = self.session.mix[k];
         let selected = self.selected == Selected::Track(k);
         let height = ui.available_height();
@@ -602,11 +656,40 @@ impl Gui<'_> {
                             s.solo = !s.solo;
                         }
                     });
-                    fader(ui, &mut s.fader_db, &[self.post[k].db]);
+                    match self.monitor_view {
+                        None => {
+                            if fader(ui, &mut s.fader_db, &[self.post[k].db], None) {
+                                s.fader_db = 0.0;
+                            }
+                        }
+                        Some(m) => {
+                            let mut v = self.session.send_db(m, k);
+                            let before = v;
+                            let cut = self.nodes[m].hello.and_then(|h| {
+                                let c = *h.cuts.get(k)?;
+                                (k < h.count as usize && c != 0).then_some(c)
+                            });
+                            let note = match cut {
+                                Some(netaudio::CUT_OFF) => "muzyk: wył.".to_string(),
+                                Some(c) => format!("muzyk: −{:.1}", c as f32 / 2.0),
+                                None => String::new(),
+                            };
+                            if fader(ui, &mut v, &[self.post[k].db], Some(&note)) {
+                                send_change = Some(None);
+                            } else if v != before {
+                                send_change = Some(Some(v));
+                            }
+                        }
+                    }
                 });
             },
         );
         self.set_strip(k, s);
+        if let (Some(m), Some(change)) = (self.monitor_view, send_change) {
+            self.session.set_send_db(m, k, change);
+            self.send_monitor(m);
+            self.dirty.get_or_insert_with(Instant::now);
+        }
     }
 
     fn master_strip(&mut self, ui: &mut egui::Ui) {
@@ -646,7 +729,14 @@ impl Gui<'_> {
                     self.selected = Selected::Master;
                 }
                 ui.add_space(58.0);
-                fader(ui, &mut m.fader_db, &[self.master[0].db, self.master[1].db]);
+                if fader(
+                    ui,
+                    &mut m.fader_db,
+                    &[self.master[0].db, self.master[1].db],
+                    None,
+                ) {
+                    m.fader_db = 0.0;
+                }
             },
         );
         self.set_master(m);
@@ -856,14 +946,30 @@ fn pan_control(ui: &mut egui::Ui, pan: &mut f32) {
     ui.label(RichText::new(text).small());
 }
 
-/// Vertical fader with its meters; double click sets 0 dB.
-fn fader(ui: &mut egui::Ui, db: &mut f32, meters: &[f32]) {
+/// Vertical fader with its meters. `send`: it sets a send to a monitor mix (drawn in
+/// another colour), with a note under the value. Returns whether it was double-clicked
+/// (reset).
+fn fader(ui: &mut egui::Ui, db: &mut f32, meters: &[f32], send: Option<&str>) -> bool {
     let text = if *db <= FADER_MIN_DB {
         "−∞".to_string()
     } else {
         format!("{db:+.1}")
     };
-    ui.label(RichText::new(text).monospace());
+    match send {
+        None => {
+            ui.label(RichText::new(text).monospace());
+        }
+        Some(note) => {
+            ui.label(RichText::new(text).monospace().color(BLUE));
+            ui.label(RichText::new(note).small().color(ORANGE));
+        }
+    }
+    let hint = if send.is_some() {
+        "Wysyłka do odsłuchu (dwuklik: jak w miksie głównym)"
+    } else {
+        "Suwak (dwuklik: 0 dB)"
+    };
+    let mut reset = false;
     let h = (ui.available_height() - 8.0).max(80.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
@@ -874,10 +980,8 @@ fn fader(ui: &mut egui::Ui, db: &mut f32, meters: &[f32]) {
                     .vertical()
                     .show_value(false),
             )
-            .on_hover_text("Suwak (dwuklik: 0 dB)");
-        if r.double_clicked() {
-            *db = 0.0;
-        }
+            .on_hover_text(hint);
+        reset = r.double_clicked();
         for &m in meters {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(METER_W, h), Sense::hover());
             let p = ui.painter();
@@ -895,6 +999,7 @@ fn fader(ui: &mut egui::Ui, db: &mut f32, meters: &[f32]) {
             );
         }
     });
+    reset
 }
 
 /// Frequency ↔ x on a logarithmic axis.

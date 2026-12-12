@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use engine::{Master, Strip, TRACKS};
+use engine::{FADER_MIN_DB, Master, Strip, TRACKS, fader_gain};
 use serde::{Deserialize, Serialize};
 
 pub const FILE: &str = "session.json";
@@ -37,6 +37,16 @@ pub struct Take {
     pub tracks: Vec<usize>,
 }
 
+/// The engineer's corrections to a musician's monitor mix (the network input on `port`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MonitorMix {
+    pub port: u16,
+    /// Per track: send level in dB relative to the track's fader; `null` = default (0 dB,
+    /// the musician's own tracks off).
+    #[serde(default)]
+    pub sends: Vec<Option<f32>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     #[serde(default)]
@@ -53,6 +63,8 @@ pub struct Session {
     pub mix: Vec<Strip>,
     #[serde(default)]
     pub master: Master,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub monitors: Vec<MonitorMix>,
 }
 
 fn default_buffer_ms() -> f64 {
@@ -81,6 +93,7 @@ impl Default for Session {
             takes: Vec::new(),
             mix: Vec::new(),
             master: Master::default(),
+            monitors: Vec::new(),
         };
         s.complete_mix();
         s
@@ -139,11 +152,52 @@ impl Session {
             .map_or(0..0, |n| n.first_track - 1..n.first_track - 1 + n.channels)
     }
 
-    /// Send gains of the monitor mix for network input `net`: the main mix without the
-    /// musician's own tracks (they hear themselves locally).
+    /// Send level of `track` in the monitor mix of network input `net`, dB relative to the
+    /// track's fader (at or below `FADER_MIN_DB`: off).
+    pub fn send_db(&self, net: usize, track: usize) -> f32 {
+        let port = self.network.get(net).map(|n| n.port);
+        let set = self
+            .monitors
+            .iter()
+            .find(|m| Some(m.port) == port)
+            .and_then(|m| m.sends.get(track).copied().flatten());
+        set.unwrap_or(if self.own_tracks(net).contains(&track) {
+            FADER_MIN_DB
+        } else {
+            0.0
+        })
+    }
+
+    /// Sets (`Some`) or resets to the default (`None`) a send of a monitor mix.
+    pub fn set_send_db(&mut self, net: usize, track: usize, db: Option<f32>) {
+        let Some(port) = self.network.get(net).map(|n| n.port) else {
+            return;
+        };
+        let i = match self.monitors.iter().position(|m| m.port == port) {
+            Some(i) => i,
+            None => {
+                self.monitors.push(MonitorMix {
+                    port,
+                    sends: Vec::new(),
+                });
+                self.monitors.len() - 1
+            }
+        };
+        let sends = &mut self.monitors[i].sends;
+        if sends.len() < TRACKS {
+            sends.resize(TRACKS, None);
+        }
+        sends[track] = db;
+        // Nothing set any more: drop the entry.
+        if sends.iter().all(Option::is_none) {
+            self.monitors.remove(i);
+        }
+    }
+
+    /// Send gains of the monitor mix for network input `net`: by default the main mix
+    /// without the musician's own tracks (they hear themselves locally).
     pub fn monitor_gains(&self, net: usize) -> [f32; TRACKS] {
-        let own = self.own_tracks(net);
-        std::array::from_fn(|t| if own.contains(&t) { 0.0 } else { 1.0 })
+        std::array::from_fn(|t| fader_gain(self.send_db(net, t)))
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
@@ -314,5 +368,25 @@ mod tests {
         assert_eq!(s.mix[0].eq.bands, engine::dsp::EqSettings::default().bands);
         assert_eq!(s.mix[1], Strip::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monitor_mixes_default_to_the_main_mix_without_own_tracks() {
+        let mut s = Session::default();
+        // Port 9502 feeds tracks 5-6.
+        let g = s.monitor_gains(1);
+        assert_eq!((g[0], g[3], g[4], g[5], g[6]), (1.0, 1.0, 0.0, 0.0, 1.0));
+        s.set_send_db(1, 0, Some(-6.0));
+        s.set_send_db(1, 4, Some(0.0)); // the musician wants to hear themselves too
+        let g = s.monitor_gains(1);
+        assert!((g[0] - 0.501).abs() < 0.001);
+        assert_eq!((g[4], g[5]), (1.0, 0.0));
+        // Other mixes are untouched; settings follow the port, not the list position.
+        assert_eq!(s.monitor_gains(0)[0], 1.0);
+        s.network.swap(0, 1);
+        assert!((s.monitor_gains(0)[0] - 0.501).abs() < 0.001);
+        s.set_send_db(0, 0, None);
+        s.set_send_db(0, 4, None);
+        assert!(s.monitors.is_empty());
     }
 }

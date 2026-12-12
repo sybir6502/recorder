@@ -1215,8 +1215,10 @@ dependencies = [
  "anyhow",
  "assert_no_alloc",
  "clap",
+ "eframe",
  "jack",
  "netaudio",
+ "rtrb",
 ]
 
 [[package]]

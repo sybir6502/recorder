@@ -155,6 +155,10 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
      recorder mnoży wysyłki do miksu węzła przez jego przyciszenia i pokazuje jego nazwę.
    - 4c. Okno lanbridge (suwaki „miks” i „ja”, przyciszenia ścieżek), widok „odsłuch:
      muzyk” w konsoli recordera, ustawienia miksów odsłuchowych w sesji.
+     ✅ Oba okna sprawdzone w pętli lokalnej: przyciszenia z mostka trafiają do recordera,
+     a ten pokazuje nazwy i własne ścieżki węzła. Wysyłki zmienione przez realizatora
+     zapisują się w `session.json` (`monitors`, tylko różnice względem domyślnych). Nazwa węzła domyślnie z nazwy komputera; bez ekranu
+     `--no-gui` (dawny wydruk w terminalu).
 5. Biblioteka efektów (od razu dostępna w looperze).
 6. Integracja z looperem (tempo i transport z recordera, pętle na osobnych ścieżkach).
 7. Magnetofon w pełni: bezstratne uzupełnianie nagrań (NACK), odtwarzanie i dogrywanie,
