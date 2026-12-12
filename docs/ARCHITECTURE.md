@@ -236,5 +236,13 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
      wiele bloków (całe podejście) zachowuje ścieżki i odstępy.
      ✅ Testy: powielenie zaraz za blokiem, wklejenie na inną ścieżkę z jej plikiem,
      wklejenie całego podejścia; w oknie: zaznaczenie, kopia na innej ścieżce, powielenie.
+     Edycja: podział bloku, wycinanie i przycinanie zaznaczonego fragmentu, przycinanie
+     krawędzi - wszystko przez zakres `trim` bloku, pliki zostają nietknięte. Kolejne
+     kawałki tego samego nagrania (podzielony blok) idą do silnika jako jeden odcinek,
+     więc podział nie dodaje przejścia. Powiększenie do 4 ramek na piksel, fala ze
+     szczytów co 32 próbki.
+     ✅ Testy: podział, wycinanie z kilku ścieżek, kopiowanie i przycinanie zakresu,
+     krawędzie w granicach nagrania, scalanie podzielonych kawałków; w oknie: wycięcie,
+     podział, przycięcie krawędzi, wyższy wiersz, zaznaczenie, powiększenie.
    - 7d. Eksport miksu do pliku.
    - 7e. NACK: bezstratne uzupełnianie nagrań z sieci.

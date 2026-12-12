@@ -1,22 +1,29 @@
-//! The timeline view: a row per track with its recordings as blocks, which can be moved
-//! (a rough edit before mixing).
+//! The timeline view: a row per track with its recordings as blocks, which can be moved,
+//! trimmed, split, copied and cut (a rough edit before mixing).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
+use std::time::Instant;
 
-use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use engine::{Command, TRACKS};
 
 use super::{Gui, RED, clock_text};
-use crate::session::Region;
+use crate::session::{PunchRange, Region};
 
-const ROW_H: f32 = 44.0;
 const NAME_W: f32 = 120.0;
 const RULER_H: f32 = 22.0;
+/// Row height a click on a track's name multiplies.
+const TALL: f32 = 3.0;
+/// Pixels at a block's edges that trim instead of moving.
+const EDGE_PX: f32 = 6.0;
 /// Samples per peak of the drawn waveforms.
-const PEAK_STEP: usize = 256;
+const PEAK_STEP: usize = 32;
+/// Closest zoom: frames per pixel.
+const MIN_FRAMES_PER_PX: f64 = 4.0;
+const YELLOW: Color32 = Color32::from_rgb(250, 210, 60);
 
 /// Waveform overviews of the recordings, read in the background.
 pub(super) struct Peaks {
@@ -27,7 +34,7 @@ pub(super) struct Peaks {
 }
 
 impl Peaks {
-    pub fn new() -> Peaks {
+    fn new() -> Peaks {
         let (tx, rx) = mpsc::channel();
         Peaks {
             map: HashMap::new(),
@@ -56,13 +63,84 @@ impl Peaks {
     }
 }
 
-/// A block being dragged: by how many frames, and whether its whole take moves.
+/// What dragging a block does: move it, or move its start or end.
+#[derive(Clone, Copy, PartialEq)]
+enum Grip {
+    Move,
+    Start,
+    End,
+}
+
+/// A block being dragged, by how many frames (moving: with its whole take?).
 #[derive(Clone, Copy)]
-pub(super) struct Drag {
+struct Drag {
     track: usize,
     index: usize,
+    grip: Grip,
     whole_take: bool,
     frames: i64,
+}
+
+/// A time range selected on consecutive tracks.
+#[derive(Clone, Copy)]
+struct Range {
+    rows: (usize, usize),
+    from: u64,
+    to: u64,
+}
+
+impl Range {
+    fn tracks(&self) -> std::ops::RangeInclusive<usize> {
+        self.rows.0..=self.rows.1
+    }
+
+    fn contains(&self, track: usize, frame: u64) -> bool {
+        self.tracks().contains(&track) && (self.from..self.to).contains(&frame)
+    }
+}
+
+/// The timeline view's state.
+pub(super) struct State {
+    peaks: Peaks,
+    /// 1: the whole song fits.
+    zoom: f32,
+    /// Row height, and the tracks shown taller.
+    height: f32,
+    tall: [bool; TRACKS],
+    drag: Option<Drag>,
+    /// Where the background's menu was opened: track and frame.
+    menu: Option<(usize, u64)>,
+    /// The selected block (track, index) and the track to paste to.
+    sel: Option<(usize, usize)>,
+    row: Option<usize>,
+    /// Copied blocks.
+    clip: Vec<(usize, Region)>,
+    range: Option<Range>,
+    /// Where a range selection started: track and frame.
+    anchor: Option<(usize, u64)>,
+    /// Horizontal scroll, and a new one to apply (after zooming).
+    scroll: f32,
+    scroll_to: Option<f32>,
+}
+
+impl State {
+    pub fn new() -> State {
+        State {
+            peaks: Peaks::new(),
+            zoom: 1.0,
+            height: 44.0,
+            tall: [false; TRACKS],
+            drag: None,
+            menu: None,
+            sel: None,
+            row: None,
+            clip: Vec::new(),
+            range: None,
+            anchor: None,
+            scroll: 0.0,
+            scroll_to: None,
+        }
+    }
 }
 
 /// Colour of a take's blocks.
@@ -74,293 +152,503 @@ fn take_color(take: u32) -> Color32 {
 /// A tick spacing (seconds) at least 70 px apart.
 fn tick_step(px_per_s: f64) -> f64 {
     [
-        0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+        0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0,
+        60.0, 120.0, 300.0, 600.0,
     ]
     .into_iter()
     .find(|s| s * px_per_s >= 70.0)
     .unwrap_or(1200.0)
 }
 
+/// Time with milliseconds, for close zoom.
+fn fine_text(secs: f64) -> String {
+    let secs = secs.max(0.0);
+    format!("{:02}:{:06.3}", (secs / 60.0) as u32, secs % 60.0)
+}
+
+/// A change of the timeline made in the view.
+enum Edit {
+    Move(Drag),
+    Trim(Drag),
+    Remove(usize, usize),
+    Raise(usize, usize),
+    Insert(usize, u32),
+    /// A copy of a block right after it.
+    Duplicate(usize, usize),
+    /// The copied blocks at a position, on a track (a single block) or their own.
+    Paste(Option<usize>, u64),
+    /// A block split at a frame; every block of some tracks split at a frame.
+    Split(usize, usize, u64),
+    SplitAt(Range),
+    Cut(Range),
+    Crop(Range),
+}
+
 impl Gui<'_> {
     pub(super) fn timeline(&mut self, ui: &mut egui::Ui) {
         let sr = self.view.sample_rate;
         let srf = sr as f64;
-        let status = self.control.status.clone();
-        let now = status.timeline.load(Relaxed);
-        let recording = self.recording();
+        let now = self.control.status.timeline.load(Relaxed);
         let total_s = (self.session.length(sr) as f64 / srf * 1.2)
             .max(now as f64 / srf + 5.0)
             .max(30.0);
+        let fit = ((ui.available_width() - NAME_W - 16.0).max(200.0) as f64) / total_s;
+        let max_zoom = (srf / MIN_FRAMES_PER_PX / fit).max(1.0) as f32;
+        let old_zoom = self.tl.zoom;
         ui.horizontal(|ui| {
             ui.add(
-                egui::Slider::new(&mut self.tl_zoom, 1.0..=64.0)
+                egui::Slider::new(&mut self.tl.zoom, 1.0..=max_zoom)
                     .logarithmic(true)
                     .show_value(false)
                     .text("powiększenie"),
             );
+            if ui
+                .button("Całość")
+                .on_hover_text("Cały utwór w oknie")
+                .clicked()
+            {
+                self.tl.zoom = 1.0;
+                self.tl.scroll_to = Some(0.0);
+            }
+            ui.add(
+                egui::Slider::new(&mut self.tl.height, 24.0..=200.0)
+                    .show_value(false)
+                    .text("wysokość"),
+            );
             ui.label(
                 RichText::new(
-                    "Przeciągnij blok, żeby go przesunąć (z Shift całe podejście) · \
-                     Ctrl+C / Ctrl+V: kopiuj i wklej w miejscu głowicy, na klikniętą \
-                     ścieżkę · Ctrl+D: powiel · prawy przycisk: menu",
+                    "Ctrl+kółko: powiększ · nazwa ścieżki: wyższy wiersz · tło: kliknij = przejdź, \
+                 przeciągnij = zaznacz fragment · blok: przeciągnij = przesuń (Shift: całe \
+                 podejście), krawędź = przytnij · S: podziel · Ctrl+C/V/D · Delete · prawy \
+                 przycisk: menu",
                 )
-                .weak(),
+                .weak()
+                .small(),
             );
         });
         if !ui.ctx().egui_wants_keyboard_input() {
             self.timeline_keys(ui.ctx(), now);
         }
-        let zoom = ui.input(|i| i.zoom_delta());
-        if zoom != 1.0 {
-            self.tl_zoom = (self.tl_zoom * zoom).clamp(1.0, 64.0);
-        }
         ui.separator();
-        egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-            let fit = ((ui.available_width() - NAME_W).max(200.0) as f64) / total_s;
-            let pps = fit * self.tl_zoom as f64;
-            let size = Vec2::new(
-                NAME_W + (total_s * pps) as f32,
-                RULER_H + ROW_H * TRACKS as f32,
-            );
-            let (rect, bg) = ui.allocate_exact_size(size, Sense::click());
-            let clip = ui.clip_rect();
-            let painter = ui.painter_at(rect);
-            let x0 = rect.left() + NAME_W;
-            let x = |f: u64| x0 + (f as f64 / srf * pps) as f32;
-            let to_frames = |px: f32| (((px - x0) as f64 / pps) * srf).max(0.0) as u64;
-            let row = |k: usize| {
-                Rect::from_min_size(
-                    Pos2::new(rect.left(), rect.top() + RULER_H + ROW_H * k as f32),
-                    Vec2::new(rect.width(), ROW_H),
-                )
-            };
-            // Rows and the punch-in range.
-            for k in 0..TRACKS {
-                if k % 2 == 1 {
-                    painter.rect_filled(row(k), 0.0, Color32::from_gray(32));
+        // Zoom around the mouse (Ctrl+wheel) or the playhead (the slider).
+        let area = ui.available_rect_before_wrap();
+        let x_view = area.left() + NAME_W;
+        let wheel = ui.input(|i| i.zoom_delta());
+        if wheel != 1.0 {
+            self.tl.zoom = (self.tl.zoom * wheel).clamp(1.0, max_zoom);
+        }
+        self.tl.zoom = self.tl.zoom.clamp(1.0, max_zoom);
+        if self.tl.zoom != old_zoom && self.tl.scroll_to.is_none() {
+            let (old, new) = (fit * old_zoom as f64, fit * self.tl.zoom as f64);
+            let playhead = x_view - self.tl.scroll + (now as f64 / srf * old) as f32;
+            let mouse = ui.input(|i| i.pointer.hover_pos()).map(|p| p.x);
+            let at = if wheel != 1.0 { mouse } else { None }
+                .unwrap_or(playhead)
+                .clamp(x_view, area.right());
+            let t = (self.tl.scroll + at - x_view) as f64 / old;
+            self.tl.scroll_to = Some(((t * new) as f32 - (at - x_view)).max(0.0));
+        }
+        let mut scroll = egui::ScrollArea::both().auto_shrink(false);
+        if let Some(x) = self.tl.scroll_to.take() {
+            scroll = scroll.horizontal_scroll_offset(x);
+        }
+        let pps = fit * self.tl.zoom as f64;
+        let out = scroll.show(ui, |ui| self.timeline_body(ui, pps, total_s, now));
+        self.tl.scroll = out.state.clamped_offset().x;
+    }
+
+    fn timeline_body(&mut self, ui: &mut egui::Ui, pps: f64, total_s: f64, now: u64) {
+        let sr = self.view.sample_rate;
+        let srf = sr as f64;
+        let status = self.control.status.clone();
+        let recording = self.recording();
+        let heights: Vec<f32> = (0..TRACKS)
+            .map(|k| self.tl.height * if self.tl.tall[k] { TALL } else { 1.0 })
+            .collect();
+        let mut tops = Vec::with_capacity(TRACKS);
+        let mut bottom = RULER_H;
+        for h in &heights {
+            tops.push(bottom);
+            bottom += h;
+        }
+        let size = Vec2::new(NAME_W + (total_s * pps) as f32, bottom);
+        let (rect, bg) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let clip = ui.clip_rect();
+        let painter = ui.painter_at(rect);
+        let x0 = rect.left() + NAME_W;
+        let x = |f: u64| x0 + (f as f64 / srf * pps) as f32;
+        let to_frames = |px: f32| (((px - x0) as f64 / pps) * srf).max(0.0) as u64;
+        let row = |k: usize| {
+            Rect::from_min_size(
+                Pos2::new(rect.left(), rect.top() + tops[k]),
+                Vec2::new(rect.width(), heights[k]),
+            )
+        };
+        let row_at = |y: f32| (0..TRACKS).find(|&k| row(k).y_range().contains(y));
+        for k in (1..TRACKS).step_by(2) {
+            painter.rect_filled(row(k), 0.0, Color32::from_gray(32));
+        }
+        let p = self.session.punch;
+        if p.from < p.to {
+            let band =
+                Rect::from_x_y_ranges(x(p.from)..=x(p.to), rect.top() + RULER_H..=rect.bottom());
+            let c = if p.on { RED } else { Color32::GRAY };
+            painter.rect_filled(band, 0.0, c.gamma_multiply(0.12));
+        }
+        // Blocks, bottom first (later ones cover earlier ones).
+        let playable = self.playable();
+        let mut action = None;
+        let mut copy = None;
+        let shift = ui.input(|i| i.modifiers.shift);
+        for k in 0..TRACKS {
+            let lane = self.session.lanes[k].clone();
+            for (i, r) in lane.iter().enumerate() {
+                let r = self.dragged(k, i, r);
+                let (from, to) = self.session.span(&r, sr);
+                let rr = row(k).shrink2(Vec2::new(0.0, 3.0));
+                let block = Rect::from_x_y_ranges(x(from)..=x(to).max(x(from) + 2.0), rr.y_range());
+                if !block.intersects(clip) {
+                    continue;
                 }
-            }
-            let p = self.session.punch;
-            if p.from < p.to {
-                let band = Rect::from_x_y_ranges(
-                    x(p.from)..=x(p.to),
-                    rect.top() + RULER_H..=rect.bottom(),
-                );
-                let c = if p.on { RED } else { Color32::GRAY };
-                painter.rect_filled(band, 0.0, c.gamma_multiply(0.12));
-            }
-            // Blocks, bottom first (later ones cover earlier ones).
-            let playable = self.playable();
-            let mut action = None;
-            let mut copy = None;
-            for k in 0..TRACKS {
-                let lane = self.session.lanes[k].clone();
-                for (i, r) in lane.iter().enumerate() {
-                    let mut r = *r;
-                    if let Some(d) = self.drag
-                        && (d.track == k && d.index == i
-                            || d.whole_take && self.session.lanes[d.track][d.index].take == r.take)
-                    {
-                        r.offset = (r.offset as i64 + d.frames).max(0) as u64;
+                let peaks = (r.take <= playable)
+                    .then(|| self.tl.peaks.get(self.dir, r.take, r.file_track(k)))
+                    .flatten();
+                paint_block(&painter, block, clip, &r, peaks.as_deref(), pps, srf, x0);
+                if self.tl.sel == Some((k, i)) {
+                    painter.rect_stroke(
+                        block,
+                        3.0,
+                        Stroke::new(2.0, YELLOW),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let id = ui.scope_id().with(("block", k, i));
+                let resp = ui.interact(block, id, Sense::click_and_drag());
+                let grip_at = |pos: Pos2| {
+                    if block.width() < 4.0 * EDGE_PX {
+                        Grip::Move
+                    } else if pos.x - block.left() < EDGE_PX {
+                        Grip::Start
+                    } else if block.right() - pos.x < EDGE_PX {
+                        Grip::End
+                    } else {
+                        Grip::Move
                     }
-                    let (from, to) = self.session.span(&r, sr);
-                    let rr = row(k).shrink2(Vec2::new(0.0, 3.0));
-                    let block =
-                        Rect::from_x_y_ranges(x(from)..=x(to).max(x(from) + 2.0), rr.y_range());
-                    let peaks = (r.take <= playable)
-                        .then(|| self.peaks.get(self.dir, r.take, r.file_track(k)))
-                        .flatten();
-                    paint_block(&painter, block, clip, &r, peaks.as_deref(), pps, srf, x0);
-                    if self.tl_sel == Some((k, i)) {
-                        let yellow = Color32::from_rgb(250, 210, 60);
-                        painter.rect_stroke(
-                            block,
-                            3.0,
-                            Stroke::new(2.0, yellow),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    let resp = ui
-                        .interact(
-                            block,
-                            ui.scope_id().with(("block", k, i)),
-                            Sense::click_and_drag(),
-                        )
-                        .on_hover_text(format!(
-                            "podejście {}  ·  {} – {}",
-                            r.take,
-                            clock_text(from as f64 / srf),
-                            clock_text(to as f64 / srf)
-                        ));
-                    if resp.clicked() || resp.drag_started() || resp.secondary_clicked() {
-                        self.tl_sel = Some((k, i));
-                        self.tl_row = Some(k);
-                    }
-                    if resp.drag_started() && !recording {
-                        self.drag = Some(Drag {
-                            track: k,
-                            index: i,
-                            whole_take: ui.input(|i| i.modifiers.shift),
-                            frames: 0,
-                        });
-                    }
-                    if resp.dragged()
-                        && let Some(d) = self.drag.as_mut()
-                        && d.track == k
-                        && d.index == i
-                    {
-                        d.frames += (resp.drag_delta().x as f64 / pps * srf) as i64;
-                    }
-                    if resp.drag_stopped()
-                        && let Some(d) = self.drag.take()
-                    {
-                        action = Some(Edit::Move(d));
-                    }
-                    resp.context_menu(|ui| {
-                        ui.label(RichText::new(format!("Podejście {}", r.take)).weak());
-                        if ui.button("Kopiuj (Ctrl+C)").clicked() {
-                            copy = Some(vec![(k, i)]);
-                        }
-                        if ui
-                            .button("Kopiuj całe podejście")
-                            .on_hover_text("Wszystkie ścieżki tego podejścia, razem")
-                            .clicked()
-                        {
-                            copy = Some(self.take_blocks(r.take));
-                        }
-                        if ui
-                            .button("Powiel (Ctrl+D)")
-                            .on_hover_text("Kopia zaraz za tym blokiem")
-                            .clicked()
-                        {
-                            action = Some(Edit::Duplicate(k, i));
-                        }
-                        ui.separator();
-                        if ui
-                            .button("Usuń z osi (Delete)")
-                            .on_hover_text("Nagranie zostaje na dysku")
-                            .clicked()
-                        {
-                            action = Some(Edit::Remove(k, i));
-                        }
-                        if ui.button("Na wierzch").clicked() {
-                            action = Some(Edit::Raise(k, i));
-                        }
+                };
+                if let Some(pos) = resp.hover_pos()
+                    && grip_at(pos) != Grip::Move
+                {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                }
+                let resp = resp.on_hover_text(format!(
+                    "podejście {}  ·  {} – {}",
+                    r.take,
+                    fine_text(from as f64 / srf),
+                    fine_text(to as f64 / srf)
+                ));
+                if resp.clicked() || resp.drag_started() || resp.secondary_clicked() {
+                    self.tl.sel = Some((k, i));
+                    self.tl.row = Some(k);
+                    self.tl.range = None;
+                }
+                if resp.drag_started() && !recording {
+                    let pos = ui.input(|i| i.pointer.press_origin());
+                    self.tl.drag = Some(Drag {
+                        track: k,
+                        index: i,
+                        grip: pos.map_or(Grip::Move, grip_at),
+                        whole_take: shift,
+                        frames: 0,
                     });
                 }
-            }
-            // The take being recorded.
-            if recording && let Some(t) = &self.take {
-                let start = status.take_start.load(Relaxed);
-                for &track in &t.tracks {
-                    let rr = row(track - 1).shrink2(Vec2::new(0.0, 3.0));
-                    let b =
-                        Rect::from_x_y_ranges(x(start)..=x(now).max(x(start) + 2.0), rr.y_range());
-                    painter.rect_filled(b, 3.0, RED.gamma_multiply(0.5));
+                if resp.dragged()
+                    && let Some(d) = self.tl.drag.as_mut()
+                    && (d.track, d.index) == (k, i)
+                {
+                    d.frames += (resp.drag_delta().x as f64 / pps * srf) as i64;
                 }
-            }
-            // Ruler and track names stay in view while scrolling.
-            let top = rect.top().max(clip.top());
-            let ruler = Rect::from_x_y_ranges(rect.x_range(), top..=top + RULER_H);
-            painter.rect_filled(ruler, 0.0, Color32::from_gray(24));
-            let step = tick_step(pps);
-            let mut s = 0.0;
-            while s <= total_s {
-                let tx = x0 + (s * pps) as f32;
-                painter.line_segment(
-                    [
-                        Pos2::new(tx, top + RULER_H - 6.0),
-                        Pos2::new(tx, top + RULER_H),
-                    ],
-                    Stroke::new(1.0, Color32::GRAY),
-                );
-                painter.text(
-                    Pos2::new(tx + 3.0, top + 2.0),
-                    egui::Align2::LEFT_TOP,
-                    clock_text(s),
-                    egui::FontId::monospace(11.0),
-                    Color32::GRAY,
-                );
-                s += step;
-            }
-            let left = rect.left().max(clip.left());
-            for k in 0..TRACKS {
-                let r = row(k);
-                let name = Rect::from_x_y_ranges(left..=left + NAME_W - 4.0, r.y_range());
-                painter.rect_filled(name, 0.0, Color32::from_gray(28));
-                let label = self.track_label(k).unwrap_or_else(|| "–".into());
-                painter.text(
-                    name.left_center() + Vec2::new(6.0, 0.0),
-                    egui::Align2::LEFT_CENTER,
-                    format!("{}  {label}", k + 1),
-                    egui::FontId::proportional(12.0),
-                    if self.armed[k] {
-                        RED
-                    } else {
-                        Color32::LIGHT_GRAY
-                    },
-                );
-            }
-            // Playhead.
-            let ph = x(now);
-            painter.line_segment(
-                [Pos2::new(ph, top), Pos2::new(ph, rect.bottom())],
-                Stroke::new(1.5, Color32::WHITE),
-            );
-            // Background: a click moves there; the right button offers this track's takes.
-            if bg.secondary_clicked()
-                && let Some(pos) = bg.interact_pointer_pos()
-            {
-                self.tl_menu = Some((
-                    ((pos.y - rect.top() - RULER_H) / ROW_H).floor().max(0.0) as usize,
-                    to_frames(pos.x),
-                ));
-            }
-            if bg.clicked()
-                && let Some(pos) = bg.interact_pointer_pos()
-            {
-                let k = ((pos.y - rect.top() - RULER_H) / ROW_H).floor();
-                self.tl_row = (k >= 0.0 && (k as usize) < TRACKS).then_some(k as usize);
-                self.tl_sel = None;
-                if pos.x > left + NAME_W {
-                    self.control.send(Command::Locate(to_frames(pos.x)));
+                if resp.drag_stopped()
+                    && let Some(d) = self.tl.drag.take()
+                {
+                    action = Some(match d.grip {
+                        Grip::Move => Edit::Move(d),
+                        _ => Edit::Trim(d),
+                    });
                 }
-            }
-            bg.context_menu(|ui| {
-                let Some((k, _)) = self.tl_menu.filter(|(k, _)| *k < TRACKS) else {
-                    ui.close();
-                    return;
-                };
-                if !self.tl_clip.is_empty() {
-                    let at = self.tl_menu.map_or(0, |(_, f)| f);
-                    if ui.button("Wklej tutaj").clicked() {
-                        action = Some(Edit::Paste(Some(k), at));
+                resp.context_menu(|ui| {
+                    ui.label(RichText::new(format!("Podejście {}", r.take)).weak());
+                    if ui.button("Kopiuj (Ctrl+C)").clicked() {
+                        copy = Some(vec![(k, i)]);
+                    }
+                    if ui
+                        .button("Kopiuj całe podejście")
+                        .on_hover_text("Wszystkie ścieżki tego podejścia, razem")
+                        .clicked()
+                    {
+                        copy = Some(self.take_blocks(r.take));
+                    }
+                    if ui
+                        .button("Powiel (Ctrl+D)")
+                        .on_hover_text("Kopia zaraz za tym blokiem")
+                        .clicked()
+                    {
+                        action = Some(Edit::Duplicate(k, i));
+                    }
+                    let inside = from < now && now < to;
+                    if ui
+                        .add_enabled(inside, egui::Button::new("Podziel w miejscu głowicy (S)"))
+                        .clicked()
+                    {
+                        action = Some(Edit::Split(k, i, now));
                     }
                     ui.separator();
-                }
-                ui.label(RichText::new(format!("Ścieżka {}: wstaw nagranie", k + 1)).weak());
-                let takes: Vec<_> = self.session.track_takes(k).cloned().collect();
-                if takes.is_empty() {
-                    ui.label("brak nagrań tej ścieżki");
-                }
-                for t in takes.iter().rev() {
-                    let text = format!(
-                        "podejście {}  ·  od {}",
-                        t.number,
-                        clock_text(t.start as f64 / srf)
-                    );
-                    if ui.button(text).clicked() {
-                        action = Some(Edit::Insert(k, t.number));
+                    if ui
+                        .button("Usuń z osi (Delete)")
+                        .on_hover_text("Nagranie zostaje na dysku")
+                        .clicked()
+                    {
+                        action = Some(Edit::Remove(k, i));
                     }
-                }
-            });
-            if let Some(blocks) = copy {
-                self.copy_blocks(ui.ctx(), &blocks);
+                    if ui.button("Na wierzch").clicked() {
+                        action = Some(Edit::Raise(k, i));
+                    }
+                });
             }
-            if let Some(a) = action {
-                self.edit_timeline(a);
+        }
+        // The take being recorded.
+        if recording && let Some(t) = &self.take {
+            let start = status.take_start.load(Relaxed);
+            for &track in &t.tracks {
+                let rr = row(track - 1).shrink2(Vec2::new(0.0, 3.0));
+                let b = Rect::from_x_y_ranges(x(start)..=x(now).max(x(start) + 2.0), rr.y_range());
+                painter.rect_filled(b, 3.0, RED.gamma_multiply(0.5));
+            }
+        }
+        // The selected range.
+        if let Some(g) = self.tl.range {
+            let band = Rect::from_x_y_ranges(
+                x(g.from)..=x(g.to),
+                row(g.rows.0).top()..=row(g.rows.1).bottom(),
+            );
+            painter.rect_filled(band, 0.0, Color32::WHITE.gamma_multiply(0.15));
+            painter.rect_stroke(
+                band,
+                0.0,
+                Stroke::new(1.0, YELLOW),
+                egui::StrokeKind::Inside,
+            );
+        }
+        // Ruler and track names stay in view while scrolling.
+        let top = rect.top().max(clip.top());
+        let ruler = Rect::from_x_y_ranges(rect.x_range(), top..=top + RULER_H);
+        painter.rect_filled(ruler, 0.0, Color32::from_gray(24));
+        let step = tick_step(pps);
+        let first = (((clip.left() - x0) as f64 / pps) / step).floor().max(0.0) as u64;
+        let last = (((clip.right() - x0) as f64 / pps) / step).ceil() as u64;
+        for n in first..=last {
+            let s = n as f64 * step;
+            let tx = x0 + (s * pps) as f32;
+            painter.line_segment(
+                [
+                    Pos2::new(tx, top + RULER_H - 6.0),
+                    Pos2::new(tx, top + RULER_H),
+                ],
+                Stroke::new(1.0, Color32::GRAY),
+            );
+            let text = if step < 0.1 {
+                fine_text(s)
+            } else {
+                clock_text(s)
+            };
+            painter.text(
+                Pos2::new(tx + 3.0, top + 2.0),
+                egui::Align2::LEFT_TOP,
+                text,
+                egui::FontId::monospace(11.0),
+                Color32::GRAY,
+            );
+        }
+        let left = rect.left().max(clip.left());
+        for k in 0..TRACKS {
+            let r = row(k);
+            let name = Rect::from_x_y_ranges(left..=left + NAME_W - 4.0, r.y_range());
+            painter.rect_filled(name, 0.0, Color32::from_gray(28));
+            let label = self.track_label(k).unwrap_or_else(|| "–".into());
+            painter.text(
+                name.left_center() + Vec2::new(6.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                format!("{}  {label}", k + 1),
+                egui::FontId::proportional(12.0),
+                if self.armed[k] {
+                    RED
+                } else {
+                    Color32::LIGHT_GRAY
+                },
+            );
+            let resp = ui
+                .interact(name, ui.scope_id().with(("name", k)), Sense::click())
+                .on_hover_text("Kliknij: wyższy (albo z powrotem niższy) wiersz tej ścieżki");
+            if resp.clicked() {
+                self.tl.tall[k] = !self.tl.tall[k];
+            }
+        }
+        // Playhead.
+        let ph = x(now);
+        painter.line_segment(
+            [Pos2::new(ph, top), Pos2::new(ph, rect.bottom())],
+            Stroke::new(1.5, Color32::WHITE),
+        );
+        // Background: a click moves there, dragging selects a range.
+        if bg.drag_started()
+            && let Some(pos) = ui.input(|i| i.pointer.press_origin())
+            && let Some(k) = row_at(pos.y)
+        {
+            self.tl.anchor = Some((k, to_frames(pos.x)));
+            self.tl.sel = None;
+        }
+        if bg.dragged()
+            && let Some((k0, f0)) = self.tl.anchor
+            && let Some(pos) = bg.interact_pointer_pos()
+        {
+            let k1 =
+                row_at(pos.y.clamp(row(0).top(), row(TRACKS - 1).bottom() - 1.0)).unwrap_or(k0);
+            let f1 = to_frames(pos.x);
+            self.tl.range = Some(Range {
+                rows: (k0.min(k1), k0.max(k1)),
+                from: f0.min(f1),
+                to: f0.max(f1),
+            });
+        }
+        if bg.drag_stopped() {
+            self.tl.anchor = None;
+            if let Some(g) = self.tl.range
+                && x(g.to) - x(g.from) < 3.0
+            {
+                self.tl.range = None;
+            }
+        }
+        if bg.clicked()
+            && let Some(pos) = bg.interact_pointer_pos()
+        {
+            self.tl.row = row_at(pos.y);
+            self.tl.sel = None;
+            self.tl.range = None;
+            if pos.x > left + NAME_W {
+                self.control.send(Command::Locate(to_frames(pos.x)));
+            }
+        }
+        if bg.secondary_clicked()
+            && let Some(pos) = bg.interact_pointer_pos()
+            && let Some(k) = row_at(pos.y)
+        {
+            self.tl.menu = Some((k, to_frames(pos.x)));
+        }
+        bg.context_menu(|ui| {
+            let Some((k, at)) = self.tl.menu else {
+                ui.close();
+                return;
+            };
+            if let Some(g) = self.tl.range.filter(|g| g.contains(k, at)) {
+                ui.label(
+                    RichText::new(format!(
+                        "Zaznaczenie {} – {}",
+                        fine_text(g.from as f64 / srf),
+                        fine_text(g.to as f64 / srf)
+                    ))
+                    .weak(),
+                );
+                if ui
+                    .button("Przytnij do zaznaczenia")
+                    .on_hover_text("Na zaznaczonych ścieżkach zostaje tylko zaznaczony fragment")
+                    .clicked()
+                {
+                    action = Some(Edit::Crop(g));
+                }
+                if ui.button("Wytnij zaznaczony fragment (Delete)").clicked() {
+                    action = Some(Edit::Cut(g));
+                }
+                if ui.button("Kopiuj (Ctrl+C)").clicked() {
+                    self.copy_range(ui.ctx(), g);
+                }
+                if ui.button("Podziel na granicach").clicked() {
+                    action = Some(Edit::SplitAt(g));
+                }
+                if ui
+                    .button("Ustaw jako zakres wstawki")
+                    .on_hover_text("Nagrywanie wstawki nagra dokładnie ten fragment")
+                    .clicked()
+                {
+                    self.set_punch(PunchRange {
+                        on: true,
+                        from: g.from,
+                        to: g.to,
+                    });
+                }
+                return;
+            }
+            if !self.tl.clip.is_empty() {
+                if ui.button("Wklej tutaj").clicked() {
+                    action = Some(Edit::Paste(Some(k), at));
+                }
+                ui.separator();
+            }
+            ui.label(RichText::new(format!("Ścieżka {}: wstaw nagranie", k + 1)).weak());
+            let takes: Vec<_> = self.session.track_takes(k).cloned().collect();
+            if takes.is_empty() {
+                ui.label("brak nagrań tej ścieżki");
+            }
+            for t in takes.iter().rev() {
+                let text = format!(
+                    "podejście {}  ·  od {}",
+                    t.number,
+                    clock_text(t.start as f64 / srf)
+                );
+                if ui.button(text).clicked() {
+                    action = Some(Edit::Insert(k, t.number));
+                }
             }
         });
+        if let Some(blocks) = copy {
+            self.copy_blocks(ui.ctx(), &blocks);
+        }
+        if let Some(a) = action {
+            self.edit_timeline(a);
+        }
+    }
+
+    /// A block as it looks while being dragged.
+    fn dragged(&self, track: usize, index: usize, r: &Region) -> Region {
+        let Some(d) = self.tl.drag else {
+            return *r;
+        };
+        let this = (d.track, d.index) == (track, index);
+        match d.grip {
+            Grip::Move => {
+                let take = self.session.lanes[d.track].get(d.index).map(|r| r.take);
+                if this || d.whole_take && take == Some(r.take) {
+                    Region {
+                        offset: (r.offset as i64 + d.frames).max(0) as u64,
+                        ..*r
+                    }
+                } else {
+                    *r
+                }
+            }
+            _ if this => self.trimmed(r, d).unwrap_or(*r),
+            _ => *r,
+        }
+    }
+
+    /// A block with an edge dragged.
+    fn trimmed(&self, r: &Region, d: Drag) -> Option<Region> {
+        let sr = self.view.sample_rate;
+        let (a, b) = self.session.span(r, sr);
+        let (a, b) = match d.grip {
+            Grip::Start => ((a as i64 + d.frames).clamp(0, b as i64 - 1) as u64, b),
+            Grip::End => (a, (b as i64 + d.frames).max(a as i64 + 1) as u64),
+            Grip::Move => (a, b),
+        };
+        self.session.with_edges(r, a, b, sr)
     }
 
     /// The blocks of a take on all tracks.
@@ -372,21 +660,33 @@ impl Gui<'_> {
             .collect()
     }
 
-    fn copy_blocks(&mut self, ctx: &egui::Context, blocks: &[(usize, usize)]) {
-        self.tl_clip = self.session.copy_blocks(blocks);
-        if !self.tl_clip.is_empty() {
-            // Something in the system clipboard, so that Ctrl+V reaches the window.
-            ctx.copy_text("recorder: nagranie z osi czasu".into());
-            self.message = match self.tl_clip.len() {
-                1 => "Skopiowano blok - Ctrl+V wkleja w miejscu głowicy".into(),
-                n => format!("Skopiowano bloki ({n}) - Ctrl+V wkleja w miejscu głowicy"),
-            };
+    fn copied(&mut self, ctx: &egui::Context) {
+        if self.tl.clip.is_empty() {
+            return;
         }
+        // Something in the system clipboard, so that Ctrl+V reaches the window.
+        ctx.copy_text("recorder: nagranie z osi czasu".into());
+        self.message = match self.tl.clip.len() {
+            1 => "Skopiowano blok - Ctrl+V wkleja w miejscu głowicy".into(),
+            n => format!("Skopiowano bloki ({n}) - Ctrl+V wkleja w miejscu głowicy"),
+        };
+    }
+
+    fn copy_blocks(&mut self, ctx: &egui::Context, blocks: &[(usize, usize)]) {
+        self.tl.clip = self.session.copy_blocks(blocks);
+        self.copied(ctx);
+    }
+
+    fn copy_range(&mut self, ctx: &egui::Context, g: Range) {
+        let sr = self.view.sample_rate;
+        self.tl.clip = self.session.copy_range(g.tracks(), g.from, g.to, sr);
+        self.copied(ctx);
     }
 
     /// Keyboard shortcuts of the timeline (`now`: the playhead).
     fn timeline_keys(&mut self, ctx: &egui::Context, now: u64) {
-        let (mut copy, mut paste, mut dup, mut delete) = (false, false, false, false);
+        let (mut copy, mut paste, mut dup, mut delete, mut split, mut escape) =
+            (false, false, false, false, false, false);
         for e in ctx.input(|i| i.events.clone()) {
             match e {
                 egui::Event::Copy => copy = true,
@@ -400,24 +700,49 @@ impl Gui<'_> {
                     egui::Key::C if modifiers.command => copy = true,
                     egui::Key::V if modifiers.command => paste = true,
                     egui::Key::D if modifiers.command => dup = true,
+                    egui::Key::S if !modifiers.command => split = true,
                     egui::Key::Delete | egui::Key::Backspace => delete = true,
+                    egui::Key::Escape => escape = true,
                     _ => {}
                 },
                 _ => {}
             }
         }
-        let sel = self.tl_sel;
-        if copy && let Some(b) = sel {
-            self.copy_blocks(ctx, &[b]);
+        let (sel, range) = (self.tl.sel, self.tl.range);
+        if copy {
+            match (range, sel) {
+                (Some(g), _) => self.copy_range(ctx, g),
+                (None, Some(b)) => self.copy_blocks(ctx, &[b]),
+                _ => {}
+            }
         }
-        if paste && !self.tl_clip.is_empty() {
-            self.edit_timeline(Edit::Paste(self.tl_row, now));
+        if paste && !self.tl.clip.is_empty() {
+            self.edit_timeline(Edit::Paste(self.tl.row, now));
         }
         if dup && let Some((k, i)) = sel {
             self.edit_timeline(Edit::Duplicate(k, i));
         }
-        if delete && let Some((k, i)) = sel {
-            self.edit_timeline(Edit::Remove(k, i));
+        if split {
+            match (sel, self.tl.row) {
+                (Some((k, i)), _) => self.edit_timeline(Edit::Split(k, i, now)),
+                (None, Some(k)) => self.edit_timeline(Edit::SplitAt(Range {
+                    rows: (k, k),
+                    from: now,
+                    to: now,
+                })),
+                _ => {}
+            }
+        }
+        if delete {
+            match (range, sel) {
+                (Some(g), _) => self.edit_timeline(Edit::Cut(g)),
+                (None, Some((k, i))) => self.edit_timeline(Edit::Remove(k, i)),
+                _ => {}
+            }
+        }
+        if escape {
+            self.tl.sel = None;
+            self.tl.range = None;
         }
     }
 
@@ -427,58 +752,28 @@ impl Gui<'_> {
             self.message = "Oś czasu zmienia się po zatrzymaniu nagrywania".into();
             return;
         }
-        let lanes = &mut self.session.lanes;
+        let sr = self.view.sample_rate;
         match edit {
-            Edit::Move(d) => {
-                let Some(take) = lanes
-                    .get(d.track)
-                    .and_then(|l| l.get(d.index))
-                    .map(|r| r.take)
-                else {
-                    return;
-                };
-                let moves = |t: usize, i: usize, r: &Region| {
-                    (t == d.track && i == d.index) || (d.whole_take && r.take == take)
-                };
-                // Blocks moved together keep their distance, also at the start.
-                let lowest = lanes
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(t, l)| l.iter().enumerate().map(move |(i, r)| (t, i, r)))
-                    .filter(|(t, i, r)| moves(*t, *i, r))
-                    .map(|(_, _, r)| r.offset)
-                    .min()
-                    .unwrap_or(0);
-                let shift = d.frames.max(-(lowest as i64));
-                for (t, lane) in lanes.iter_mut().enumerate() {
-                    for (i, r) in lane.iter_mut().enumerate() {
-                        if moves(t, i, r) {
-                            r.offset = (r.offset as i64 + shift) as u64;
-                        }
-                    }
+            Edit::Move(d) => self.move_blocks(d),
+            Edit::Trim(d) => {
+                let lane = &self.session.lanes[d.track];
+                if let Some(r) = lane.get(d.index).and_then(|r| self.trimmed(r, d)) {
+                    self.session.lanes[d.track][d.index] = r;
                 }
             }
             Edit::Remove(k, i) => {
-                if i < lanes[k].len() {
-                    lanes[k].remove(i);
+                if i < self.session.lanes[k].len() {
+                    self.session.lanes[k].remove(i);
                 }
-                self.tl_sel = None;
+                self.tl.sel = None;
             }
             Edit::Raise(k, i) => {
-                if i < lanes[k].len() {
-                    let r = lanes[k].remove(i);
-                    lanes[k].push(r);
-                    self.tl_sel = Some((k, lanes[k].len() - 1));
+                let lane = &mut self.session.lanes[k];
+                if i < lane.len() {
+                    let r = lane.remove(i);
+                    lane.push(r);
+                    self.tl.sel = Some((k, lane.len() - 1));
                 }
-            }
-            Edit::Duplicate(k, i) => {
-                let sr = self.view.sample_rate;
-                self.tl_sel = self.session.duplicate(k, i, sr).map(|j| (k, j));
-            }
-            Edit::Paste(track, at) => {
-                let sr = self.view.sample_rate;
-                let placed = self.session.paste(&self.tl_clip, track, at, sr);
-                self.tl_sel = placed.last().copied();
             }
             Edit::Insert(k, number) => {
                 if let Some(t) = self.session.take_of(k, number) {
@@ -493,25 +788,73 @@ impl Gui<'_> {
                     self.session.add_region(k, r);
                 }
             }
+            Edit::Duplicate(k, i) => {
+                self.tl.sel = self.session.duplicate(k, i, sr).map(|j| (k, j));
+            }
+            Edit::Paste(track, at) => {
+                let placed = self.session.paste(&self.tl.clip, track, at, sr);
+                self.tl.sel = placed.last().copied();
+            }
+            Edit::Split(k, i, at) => {
+                if self.session.split_block(k, i, at, sr) {
+                    self.tl.sel = Some((k, i + 1));
+                } else {
+                    self.message = "Głowica musi stać wewnątrz bloku".into();
+                    return;
+                }
+            }
+            Edit::SplitAt(g) => {
+                self.session.split_at(g.tracks(), g.from, sr);
+                if g.to > g.from {
+                    self.session.split_at(g.tracks(), g.to, sr);
+                }
+                self.tl.sel = None;
+            }
+            Edit::Cut(g) => {
+                self.session.cut(g.tracks(), g.from, g.to, sr);
+                self.tl.sel = None;
+                self.tl.range = None;
+            }
+            Edit::Crop(g) => {
+                self.session.crop(g.tracks(), g.from, g.to, sr);
+                self.tl.sel = None;
+            }
         }
         self.clips_dirty = true;
         self.relocate = true;
         self.dirty.get_or_insert_with(Instant::now);
     }
-}
 
-use std::time::Instant;
-
-/// A change of the timeline made in the view.
-enum Edit {
-    Move(Drag),
-    Remove(usize, usize),
-    Raise(usize, usize),
-    Insert(usize, u32),
-    /// A copy of a block right after it.
-    Duplicate(usize, usize),
-    /// The copied blocks at a position, on a track (a single block) or their own.
-    Paste(Option<usize>, u64),
+    fn move_blocks(&mut self, d: Drag) {
+        let lanes = &mut self.session.lanes;
+        let Some(take) = lanes
+            .get(d.track)
+            .and_then(|l| l.get(d.index))
+            .map(|r| r.take)
+        else {
+            return;
+        };
+        let moves = |t: usize, i: usize, r: &Region| {
+            (t == d.track && i == d.index) || (d.whole_take && r.take == take)
+        };
+        // Blocks moved together keep their distance, also at the start.
+        let lowest = lanes
+            .iter()
+            .enumerate()
+            .flat_map(|(t, l)| l.iter().enumerate().map(move |(i, r)| (t, i, r)))
+            .filter(|(t, i, r)| moves(*t, *i, r))
+            .map(|(_, _, r)| r.offset)
+            .min()
+            .unwrap_or(0);
+        let shift = d.frames.max(-(lowest as i64));
+        for (t, lane) in lanes.iter_mut().enumerate() {
+            for (i, r) in lane.iter_mut().enumerate() {
+                if moves(t, i, r) {
+                    r.offset = (r.offset as i64 + shift) as u64;
+                }
+            }
+        }
+    }
 }
 
 /// Draws a block with its waveform (`peaks` of the whole recording).
@@ -561,8 +904,8 @@ fn paint_block(
         Stroke::new(1.0, Color32::from_gray(160)),
         egui::StrokeKind::Inside,
     );
-    let label = match r.trim {
-        Some(_) => format!("{} wstawka", r.take),
+    let label = match r.source {
+        Some(s) => format!("{} · ze ścieżki {s}", r.take),
         None => format!("{}", r.take),
     };
     painter.text(

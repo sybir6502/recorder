@@ -100,7 +100,17 @@ Okno:
   - prawy przycisk na bloku: „Usuń z osi” (nagranie zostaje na dysku), „Na wierzch”;
   - prawy przycisk w pustym miejscu wiersza: wstawia z powrotem dowolne podejście tej
     ścieżki w jego pierwotnym miejscu;
-  - kliknięcie w tło przenosi tam odtwarzanie; Ctrl+kółko albo suwak powiększa.
+  - kliknięcie w tło przenosi tam odtwarzanie;
+  - Ctrl+kółko powiększa wokół myszy (aż do milisekund), suwak wokół głowicy, „Całość”
+    pokazuje cały utwór; suwak „wysokość” zmienia wysokość wierszy, a kliknięcie nazwy
+    ścieżki powiększa tylko ją;
+  - przeciągnięcie krawędzi bloku przycina go od początku albo od końca;
+  - S dzieli zaznaczony blok w miejscu głowicy (bez zaznaczenia: bloki klikniętej
+    ścieżki); podzielone części grają dalej bez żadnej zmiany brzmienia;
+  - przeciągnięcie po tle zaznacza fragment czasu na jednej albo kilku ścieżkach. Prawy
+    przycisk w zaznaczeniu: „Przytnij do zaznaczenia”, „Wytnij zaznaczony fragment”
+    (Delete), „Kopiuj” (Ctrl+C), „Podziel na granicach”, „Ustaw jako zakres wstawki”.
+    Escape zdejmuje zaznaczenie;
   - kliknięcie zaznacza blok; Ctrl+C kopiuje go (w menu także „Kopiuj całe podejście”),
     Ctrl+V wkleja w miejscu głowicy na ścieżkę klikniętą ostatnio (można więc powielić
     fragment na innej ścieżce), Ctrl+D powiela blok zaraz za nim, Delete usuwa go z osi.

@@ -157,18 +157,10 @@ struct Gui<'a> {
     confirm_clear: bool,
     /// What the window shows below the transport.
     mode: Mode,
-    peaks: timeline::Peaks,
-    /// Timeline zoom (1: the whole song fits).
-    tl_zoom: f32,
-    drag: Option<timeline::Drag>,
-    /// Where the timeline's menu was opened: track and frame.
-    tl_menu: Option<(usize, u64)>,
+    tl: timeline::State,
     /// The timeline changed while playing: play on from the same place with it.
     relocate: bool,
-    /// The selected block (track, index), the track to paste to, and the copied blocks.
-    tl_sel: Option<(usize, usize)>,
-    tl_row: Option<usize>,
-    tl_clip: Vec<(usize, Region)>,
+
     /// The tracks' recordings changed: hand them to the engine again.
     clips_dirty: bool,
     /// Position being dragged on the timeline bar, seconds.
@@ -251,14 +243,9 @@ pub fn run(
                 last_recorded: 0,
                 confirm_clear: false,
                 mode: Mode::Console,
-                peaks: timeline::Peaks::new(),
-                tl_zoom: 1.0,
-                drag: None,
-                tl_menu: None,
+                tl: timeline::State::new(),
                 relocate: false,
-                tl_sel: None,
-                tl_row: None,
-                tl_clip: Vec::new(),
+
                 clips_dirty: false,
                 seek: None,
                 message,
@@ -641,9 +628,7 @@ impl Gui<'_> {
         status.last_take_written.store(0, Relaxed);
         self.playable_base = 0;
         self.written_seen = 0;
-        self.peaks = timeline::Peaks::new();
-        self.tl_sel = None;
-        self.tl_clip.clear();
+        self.tl = timeline::State::new();
         self.last_recorded = 0;
         self.clips_dirty = true;
         self.dirty = None;
