@@ -60,12 +60,14 @@ impl PlayoutHistory {
 
     /// `heard` for an input frame captured at local frame `local`, with `latency` frames
     /// of round-trip (output + input) latency: the musician played it while hearing what we
-    /// output `latency` frames earlier. `packet::UNKNOWN` if not known.
+    /// output `latency` frames earlier. `packet::UNKNOWN` if not known (also before the
+    /// remote clock's frame 0).
     pub fn heard(&self, local: u64, latency: u64) -> u64 {
         local
             .checked_sub(latency)
             .and_then(|t| self.remote_at(t))
-            .map_or(crate::packet::UNKNOWN, |p| p.round().max(0.0) as u64)
+            .filter(|p| *p >= 0.0)
+            .map_or(crate::packet::UNKNOWN, |p| p.round() as u64)
     }
 }
 

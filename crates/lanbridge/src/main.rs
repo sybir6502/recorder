@@ -41,8 +41,9 @@ struct Args {
     /// Liczba wyjść (kanałów odbieranych); 0 = bez odbioru.
     #[arg(long, default_value_t = 2)]
     outputs: usize,
-    /// Bufor odbioru ponad najszybsze pakiety, ms. Musi pokryć pakiet nadawcy i wahania sieci.
-    #[arg(long, default_value_t = 4.0)]
+    /// Zapas bufora odbioru na wahania sieci, ms (kabel: 2, Wi-Fi: 20-30). Bloki JACK
+    /// obu stron mostek dolicza sam.
+    #[arg(long, default_value_t = 2.0)]
     buffer_ms: f64,
     /// Format próbek: f32 albo s24.
     #[arg(long, default_value = "f32")]
@@ -139,9 +140,9 @@ fn main() -> Result<()> {
         netaudio::receiver_link(socket, sending.then_some(stream), rx_stats.clone());
     threads.push(rworker.spawn(stop.clone())?);
 
-    let target = (args.buffer_ms * sample_rate as f64 / 1000.0).round() as u32;
+    let margin = (args.buffer_ms.max(0.0) * sample_rate as f64 / 1000.0).round() as u32;
     let mut receiver = Receiver::new(
-        ReceiverConfig::new(args.outputs.max(1), sample_rate, target),
+        ReceiverConfig::new(args.outputs.max(1), sample_rate, margin),
         rx_stats.clone(),
     );
     let mut history = PlayoutHistory::new();
@@ -205,18 +206,15 @@ fn main() -> Result<()> {
         connect_hardware(active.as_client(), &in_names, &out_names);
     }
 
-    println!(
-        "lanbridge: {} Hz, bufor JACK {} ramek, strumień {:08x}",
-        sample_rate, max_block, stream
-    );
+    println!("lanbridge: {sample_rate} Hz, strumień {stream:08x}");
     match dest {
         Some(d) if sending => println!("  wysyłam {} kanałów ({:?}) do {d}", args.inputs, format),
         _ => println!("  nie wysyłam (brak --send)"),
     }
     if args.outputs > 0 {
         println!(
-            "  odbieram na {} → {} wyjść, bufor {:.1} ms ({} ramek)",
-            args.listen, args.outputs, args.buffer_ms, target
+            "  odbieram na {} → {} wyjść, zapas na wahania sieci {} ms",
+            args.listen, args.outputs, args.buffer_ms
         );
     }
     println!("  Ctrl+C kończy.");
@@ -264,12 +262,13 @@ fn status_line(
     let mut s = String::new();
     if rx.stream != 0 {
         s += &format!(
-            "odbiór {:08x}: {} pak/s {:.1} Mbit/s, bufor {:.1} ms, zegar {:+.1} ppm, \
-             zgubione {}, spóźnione {}, braki {} ramek, resync {}",
+            "odbiór {:08x}: {} pak/s {:.1} Mbit/s, bufor {:.1} ms (cel {:.1}), \
+             zegar {:+.1} ppm, zgubione {}, spóźnione {}, braki {} ramek, resync {}",
             rx.stream,
             rx.packets - prx.packets,
             (rx.bytes - prx.bytes) as f64 * 8e-6,
             ms(rx.fill),
+            ms(rx.target),
             rx.ratio_ppb as f64 / 1000.0,
             rx.lost,
             rx.late,

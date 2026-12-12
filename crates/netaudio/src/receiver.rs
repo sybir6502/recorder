@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 use crate::interp::{HALF, SincTable, TAPS};
-use crate::packet::AudioChunk;
+use crate::packet::{AudioChunk, FLAG_BLOCK_END};
 use crate::stats::Stats;
 
 #[derive(Clone, Copy, Debug)]
@@ -14,9 +14,11 @@ pub struct ReceiverConfig {
     /// Output channels; stream channels beyond these are dropped, missing ones are silent.
     pub channels: usize,
     pub sample_rate: u32,
-    /// Frames kept buffered beyond what the interpolator needs. Must cover network jitter
-    /// plus the sender's packet size. Total added latency ≈ `target + HALF` frames.
-    pub target_frames: u32,
+    /// Frames kept buffered for network jitter. The receiver adds the sender's block (from
+    /// the block-end flags) and its own block to it by itself: the buffer target is
+    /// `margin + sender block + own block`, and the added latency about
+    /// `target - sender block / 2 + HALF` frames.
+    pub margin_frames: u32,
     /// Ring size in frames (rounded up to a power of two). Bounds how far ahead packets
     /// may be accepted.
     pub capacity: usize,
@@ -25,11 +27,11 @@ pub struct ReceiverConfig {
 }
 
 impl ReceiverConfig {
-    pub fn new(channels: usize, sample_rate: u32, target_frames: u32) -> ReceiverConfig {
+    pub fn new(channels: usize, sample_rate: u32, margin_frames: u32) -> ReceiverConfig {
         ReceiverConfig {
             channels,
             sample_rate,
-            target_frames,
+            margin_frames,
             capacity: 16_384,
             max_ppm: 1000.0,
         }
@@ -39,7 +41,8 @@ impl ReceiverConfig {
 /// Where the receiver was in the sender's clock at the start of a block.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Playout {
-    /// Sender clock of the first output frame of the block.
+    /// Sender clock of the first output frame of the block (negative before the sender's
+    /// frame 0).
     pub pos: f64,
     /// Sender frames per output frame.
     pub ratio: f64,
@@ -56,8 +59,18 @@ const PEAK_WINDOW: f64 = 0.25;
 /// modulate pitch, fast enough to absorb a 100 ppm clock difference within seconds.
 const LOOP_HZ: f64 = 0.05;
 const DAMPING: f64 = 0.8;
+/// Internal positions are the sender's clock plus this offset, so that playback can start
+/// before the sender's frame 0 (a sender clock that starts at zero is normal).
+const BIAS: u64 = 1 << 32;
 /// Without data for this long the receiver goes idle and restarts on the next packet.
 const IDLE_SECONDS: f64 = 0.5;
+/// Sender block estimate: the shortest of this many spans between block ends (a lost
+/// block-end packet only makes one span longer).
+const SPANS: usize = 8;
+/// A target change by more than this fraction (the sender's or our block size changed,
+/// e.g. PipeWire switched the quantum) places playback again instead of letting the slow
+/// rate loop drift there.
+const RETARGET: f64 = 0.25;
 
 /// Delay-locked loop that turns jittery callback wake-up times into a smooth time base
 /// for audio blocks (F. Adriaensen, "Using a DLL to filter time"). A callback that wakes
@@ -122,7 +135,7 @@ pub struct Receiver {
     mask: u64,
     running: bool,
     stream: u32,
-    /// Read position in the sender's clock: integer and fractional part.
+    /// Read position in the sender's clock (+ `BIAS`): integer and fractional part.
     pos_i: u64,
     pos_f: f64,
     /// One past the newest frame received.
@@ -134,10 +147,23 @@ pub struct Receiver {
     peak_left: f64,
     /// Largest `end - arrival time` (in frames) among packets pushed since the last block.
     arrival_max: f64,
-    /// Seconds left in which the read position is still provisional (set by `sync_to`):
-    /// measured fills above the target move it forward, so that it ends up where the
-    /// peak fill - what the rate loop holds - equals the target.
+    /// Seconds left in which the read position is provisional (after `start_align`): it
+    /// is moved so that the peak fill measured so far - what the rate loop holds - equals
+    /// the target. Output is muted meanwhile.
     align_left: f64,
+    align_peak: f64,
+    /// Buffer target in frames: margin + sender block + our block.
+    target: f64,
+    recv_block: u32,
+    /// Sender block estimate (0 = no block-end flags seen yet), the spans it comes from,
+    /// and the end of the last block-end packet (0 = none).
+    send_block: u32,
+    spans: [u32; SPANS],
+    span_next: usize,
+    block_end: u64,
+    /// Largest packet seen: a lower bound of the sender block while there are no
+    /// block-end flags.
+    largest_packet: u32,
     integ: f64,
     ratio: f64,
     kp: f64,
@@ -149,7 +175,7 @@ impl Receiver {
     pub fn new(cfg: ReceiverConfig, stats: Arc<Stats>) -> Receiver {
         let cap = cfg
             .capacity
-            .max(4 * (cfg.target_frames as usize + TAPS))
+            .max(4 * (cfg.margin_frames as usize + TAPS))
             .next_power_of_two();
         let wn = 2.0 * std::f64::consts::PI * LOOP_HZ;
         let fs = cfg.sample_rate as f64;
@@ -173,6 +199,14 @@ impl Receiver {
             peak_left: PEAK_WINDOW,
             arrival_max: f64::MIN,
             align_left: 0.0,
+            align_peak: f64::MIN,
+            target: cfg.margin_frames as f64,
+            recv_block: 0,
+            send_block: 0,
+            spans: [0; SPANS],
+            span_next: 0,
+            block_end: 0,
+            largest_packet: 0,
             integ: 0.0,
             ratio: 1.0,
             kp: 2.0 * DAMPING * wn / fs,
@@ -207,27 +241,80 @@ impl Receiver {
         self.ring.fill(0.0);
     }
 
+    /// The target the block sizes call for now.
+    fn wanted_target(&self) -> f64 {
+        // Until block ends are seen, guess the sender uses a block like ours (the usual
+        // setup); a larger packet proves it bigger.
+        let send = if self.send_block > 0 {
+            self.send_block
+        } else {
+            self.largest_packet.max(self.recv_block)
+        };
+        self.cfg.margin_frames as f64 + send as f64 + self.recv_block as f64
+    }
+
     /// Restarts playback at the target behind `end`. The position is provisional: the rest
     /// of the sender's block may still arrive (possibly after the next audio block) and
-    /// that block starts later, so `process` moves it forward to where the peak fill
-    /// measured over one window equals the target.
+    /// that block starts later, so `process` places it from the measured fill.
     fn sync_to(&mut self, end: u64) {
         self.newest = end;
-        self.pos_i = end.saturating_sub(HALF as u64 + self.cfg.target_frames as u64);
+        self.target = self.wanted_target();
+        self.pos_i = end.saturating_sub(HALF as u64 + self.target as u64);
         self.pos_f = 0.0;
-        self.fill_avg = self.cfg.target_frames as f64;
+        self.arrival_max = f64::MIN;
+        self.block_end = 0;
+        self.start_align();
+    }
+
+    /// Mutes the output for one measurement window while `process` places playback.
+    fn start_align(&mut self) {
+        self.align_left = PEAK_WINDOW;
+        self.align_peak = f64::MIN;
+        self.fill_avg = self.target;
         self.peak_cur = f64::MIN;
         self.peak_prev = f64::MIN;
         self.peak_left = PEAK_WINDOW;
-        self.arrival_max = f64::MIN;
-        self.align_left = PEAK_WINDOW;
+    }
+
+    /// Moves the read position by `shift` frames (either way), clearing what falls behind.
+    fn shift_pos(&mut self, shift: f64) {
+        let old_horizon = self.horizon();
+        let adv = self.pos_f + shift;
+        let whole = adv.floor();
+        self.pos_f = adv - whole;
+        self.pos_i = self.pos_i.saturating_add_signed(whole as i64);
+        if self.pos_i == 0 {
+            self.pos_f = self.pos_f.max(0.0);
+        }
+        self.clear_between(old_horizon, self.horizon());
+    }
+
+    /// Learns the sender's block size from the spans between block-end packets.
+    fn note_block_end(&mut self, end: u64) {
+        if self.block_end != 0 && end > self.block_end {
+            let span = end - self.block_end;
+            if span <= self.cfg.capacity as u64 / 4 {
+                self.spans[self.span_next] = span as u32;
+                self.span_next = (self.span_next + 1) % SPANS;
+                self.send_block = self
+                    .spans
+                    .iter()
+                    .copied()
+                    .filter(|&s| s > 0)
+                    .min()
+                    .unwrap_or(0);
+            }
+        }
+        self.block_end = self.block_end.max(end);
     }
 
     /// Takes one decoded packet. Audio-thread safe.
     pub fn push(&mut self, chunk: &AudioChunk) {
         let h = &chunk.header;
         let frames = h.frames as u64;
-        let ts = h.timestamp;
+        let Some(ts) = h.timestamp.checked_add(BIAS) else {
+            return;
+        };
         let Some(end) = ts.checked_add(frames) else {
             return;
         };
@@ -240,6 +327,9 @@ impl Receiver {
             self.clear_ring();
             self.stream = h.stream;
             self.running = true;
+            self.send_block = 0;
+            self.spans = [0; SPANS];
+            self.largest_packet = 0;
             self.sync_to(end);
             self.stats.stream.store(h.stream as u64, Relaxed);
         }
@@ -252,7 +342,10 @@ impl Receiver {
                 self.clear_ring();
                 self.sync_to(end);
             } else {
-                Stats::add(&self.stats.late, 1);
+                // While playback is being placed (output muted) this is not a loss.
+                if self.align_left <= 0.0 {
+                    Stats::add(&self.stats.late, 1);
+                }
                 return;
             }
         } else if end > horizon + cap {
@@ -278,6 +371,10 @@ impl Receiver {
         }
         if end > self.newest {
             self.newest = end;
+        }
+        self.largest_packet = self.largest_packet.max(h.frames as u32);
+        if h.flags & FLAG_BLOCK_END != 0 {
+            self.note_block_end(end);
         }
         let fs = self.cfg.sample_rate as f64;
         self.arrival_max = self
@@ -305,7 +402,15 @@ impl Receiver {
         }
         let fs = self.cfg.sample_rate as f64;
         let dt = frames as f64 / fs;
-        let target = self.cfg.target_frames as f64;
+        self.recv_block = frames as u32;
+        let wanted = self.wanted_target();
+        if self.align_left <= 0.0 && (wanted - self.target).abs() > RETARGET * self.target {
+            self.target = wanted;
+            Stats::add(&self.stats.resyncs, 1);
+            self.start_align();
+        }
+        self.target = wanted;
+        let target = wanted;
         let fill = self.fill();
 
         if fill < -IDLE_SECONDS * fs {
@@ -324,22 +429,28 @@ impl Receiver {
             let pos = self.pos_i as f64 + self.pos_f;
             let m = self.arrival_max + now * fs * 1e-9 - pos - HALF as f64;
             if self.align_left > 0.0 {
-                // Place playback so that the peak fill is exactly the target. It only
-                // moves forward, over frames not played yet or just played once.
-                let shift = (m - target).max(0.0);
-                let old_horizon = self.horizon();
-                let adv = self.pos_f + shift;
-                let whole = adv.floor();
-                self.pos_f = adv - whole;
-                self.pos_i += whole as u64;
-                self.clear_between(old_horizon, self.horizon());
-                self.peak_cur = self.peak_cur.max(m - shift);
+                self.align_peak = self.align_peak.max(m);
             } else {
                 self.peak_cur = self.peak_cur.max(m);
             }
             self.arrival_max = f64::MIN;
         }
-        self.align_left -= dt;
+        let aligning = self.align_left > 0.0;
+        if aligning {
+            // Place playback so that the peak fill so far is exactly the target (also
+            // when the target changes: the sender's block is learned meanwhile).
+            if self.align_peak > f64::MIN {
+                self.shift_pos(self.align_peak - target);
+                self.align_peak = target;
+            }
+            self.fill_avg = target;
+            self.align_left -= dt;
+            if self.align_left <= 0.0 {
+                // Hand over to the rate loop, which starts from the placed fill.
+                self.peak_cur = self.align_peak;
+                self.peak_left = PEAK_WINDOW;
+            }
+        }
         self.peak_left -= dt;
         if self.peak_left <= 0.0 {
             self.peak_prev = self.peak_cur;
@@ -351,7 +462,7 @@ impl Receiver {
             self.fill_avg += (peak - self.fill_avg) * (1.0 - (-dt / FILL_TAU).exp());
         }
         let threshold = target.max(128.0);
-        if fill >= 0.0 && (self.fill_avg - target).abs() > threshold {
+        if !aligning && fill >= 0.0 && (self.fill_avg - target).abs() > threshold {
             // Persistently far off (a stall, an xrun at either end): jump instead of
             // slowly pulling the rate for many seconds.
             Stats::add(&self.stats.resyncs, 1);
@@ -365,11 +476,12 @@ impl Receiver {
         self.integ = (self.integ + self.ki * err * dt).clamp(-max, max);
         self.ratio = 1.0 + (self.kp * err + self.integ).clamp(-max, max);
         self.stats.fill.store(self.fill_avg.round() as i64, Relaxed);
+        self.stats.target.store(target.round() as i64, Relaxed);
         self.stats
             .ratio_ppb
             .store(((self.ratio - 1.0) * 1e9).round() as i64, Relaxed);
         let start = Playout {
-            pos: self.pos_i as f64 + self.pos_f,
+            pos: (self.pos_i as f64 - BIAS as f64) + self.pos_f,
             ratio: self.ratio,
         };
 
@@ -401,10 +513,11 @@ impl Receiver {
             // packet or the next lap of the ring cannot replay stale audio.
             self.clear_between(old_horizon, self.horizon());
         }
-        for out in outs.iter_mut().skip(used) {
+        let silent = if aligning { 0 } else { used };
+        for out in outs.iter_mut().skip(silent) {
             out[..frames].fill(0.0);
         }
-        if underrun > 0 {
+        if underrun > 0 && !aligning {
             Stats::add(&self.stats.underrun_frames, underrun);
         }
         Some(start)

@@ -1,7 +1,7 @@
 //! Wire format (see `docs/PROTOCOL.md`). Encoding and decoding never allocate.
 
 pub const MAGIC: [u8; 2] = *b"NA";
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 /// Largest datagram we send: Ethernet MTU 1500 minus IPv4 (20) and UDP (8) headers.
 pub const MAX_DATAGRAM: usize = 1472;
 pub const HEADER_LEN: usize = 12;
@@ -15,6 +15,8 @@ pub const MAX_PACKET_SAMPLES: usize = MAX_PAYLOAD / 3;
 pub const UNKNOWN: u64 = u64::MAX;
 
 pub const FLAG_RETRANSMIT: u8 = 1;
+/// Last packet of a sender block: tells receivers the sender's block size.
+pub const FLAG_BLOCK_END: u8 = 2;
 
 const KIND_AUDIO: u8 = 1;
 const KIND_NACK: u8 = 2;

@@ -95,8 +95,11 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
    rozjazdu zegarów w pętli zwrotnej, testy z symulowaną siecią (straty, wahania, dryf).
    ✅ Pakiety (f32/s24, podział na grupy kanałów), odbiornik z interpolacją sinc i
    regulatorem zegara, historia odtwarzania (`heard`), ping/RTT, mostek JACK.
-   Do zrobienia: pomiary na prawdziwym sprzęcie w LAN, priorytet czasu rzeczywistego
-   wątków sieciowych, ukrywanie strat.
+   ✅ Sprawdzone na PipeWire w pętli lokalnej (kwanty 64-1024, zmiana kwantu w trakcie):
+   bufor dobierany sam z bloków obu stron (protokół v2), czysty start.
+   Do zrobienia: priorytet czasu rzeczywistego wątków sieciowych (na pętli lokalnej
+   zdarzają się przestoje kilku ms i pojedyncze braki), pomiary na prawdziwym sprzęcie
+   w LAN, ukrywanie strat.
 2. Silnik recordera: 16 ścieżek z sieci i wejść lokalnych, nagrywanie z wyrównaniem czasu,
    zapis na dysk, sesje.
 3. Mikser z korektorem, GUI.

@@ -1,4 +1,4 @@
-# Protokół audio (wersja 1)
+# Protokół audio (wersja 2)
 
 Prosty protokół na UDP do przesyłania nieskompresowanego dźwięku w sieci LAN, z
 dokładnymi znacznikami czasu. Implementacja: `crates/netaudio`.
@@ -11,7 +11,9 @@ dokładnymi znacznikami czasu. Implementacja: `crates/netaudio`.
   (w JACK `last_frame_time` rozszerzony do 64 bitów). Biegnie też podczas xrunów, więc
   zgubiony cykl to luka w strumieniu, a nie przesunięcie zegara.
 - **Blok**: ramki z jednego okresu JACK nadawcy. Blok trafia do jednego pakietu, a jeśli się
-  nie mieści - do kilku pakietów z kolejnymi grupami kanałów (ten sam `timestamp`).
+  nie mieści - do kilku pakietów z kolejnymi grupami kanałów (ten sam `timestamp`) i/lub
+  kolejnymi odcinkami czasu. Ostatni pakiet bloku ma flagę „koniec bloku”: z odstępów między
+  takimi pakietami odbiornik zna rozmiar bloku nadawcy.
 
 ## Format
 
@@ -23,7 +25,7 @@ Nagłówek wspólny (12 bajtów):
 | Bajty | Pole | Opis |
 |---|---|---|
 | 0-1 | `magic` | `"NA"` |
-| 2 | `version` | 1 |
+| 2 | `version` | 2 (pakiety innej wersji są odrzucane) |
 | 3 | `kind` | 1 Audio, 2 Nack, 3 Ping, 4 Pong |
 | 4-7 | `stream` | identyfikator strumienia |
 | 8-11 | `seq` | numer pakietu w strumieniu (zawija się); Ping/Pong: numer pingu |
@@ -40,7 +42,7 @@ Nagłówek wspólny (12 bajtów):
 | 35 | `ch_first` | pierwszy kanał w pakiecie |
 | 36 | `ch_count` | liczba kanałów w pakiecie |
 | 37 | `format` | 0 = f32, 1 = s24 (3 bajty, ze znakiem) |
-| 38 | `flags` | bit 0: retransmisja |
+| 38 | `flags` | bit 0: retransmisja; bit 1: ostatni pakiet bloku nadawcy |
 | 39 | - | zarezerwowane (0) |
 | 40- | dane | `frames × ch_count` próbek, ramka po ramce (przeplatane) |
 
@@ -77,8 +79,20 @@ znaczniki czasu w strumieniu.
   Czas bloków odbiorcy przechodzi przez filtr DLL (0,1 Hz), żeby spóźnione budzenie
   callbacku nie wyglądało jak zmiana wypełnienia. W symulacji: dryf ±150 ppm, wahania 2 ms,
   budzenie ±1 ms → `ratio` w granicach ±12 ppm (0,02 centa).
-- **Bufor (`target`)** liczy się od najszybszych pakietów: musi pokryć pakiet nadawcy i
-  wahania sieci. Dodane opóźnienie ≈ `target` − pół pakietu + 16 ramek interpolatora.
+- **Bufor (`target`)** liczy się od najszybszych pakietów i odbiornik dobiera go sam:
+  `target = zapas + blok nadawcy + własny blok`. Blok nadawcy wynika z flag końca bloku
+  (najkrótszy z 8 ostatnich odstępów; zgubiony pakiet tylko wydłuża jeden odstęp), zanim
+  się pojawią - przyjmowany jest równy własnemu. Użytkownik podaje tylko zapas na wahania
+  sieci (`ReceiverConfig::margin_frames`). Dodane opóźnienie ≈ `target` − pół bloku nadawcy
+  + 16 ramek interpolatora.
+- **Start i zmiana bloków**: po starcie strumienia (i po resynchronizacji) wyjście jest
+  wyciszone przez jedno okno pomiaru (0,25 s), a pozycja odtwarzania jest ustawiana tak, by
+  szczytowe wypełnienie było równe celowi - także gdy reszta bloku nadawcy przychodzi po
+  pierwszym bloku odbiorcy. Gdy cel zmieni się o ponad 25 % (np. PipeWire zmienił kwant),
+  odbiornik wyrównuje się tak samo od nowa, zamiast powoli dochodzić regulatorem.
+- **Dowolny zegar nadawcy**: pozycje wewnątrz są przesunięte o 2³², więc odtwarzanie może
+  zacząć się przed ramką 0 nadawcy (zegar od zera jest normalny); `heard` sprzed ramki 0
+  jest nieznane.
 - **Xrun odbiorcy**: pominięte cykle (luka w zegarze ramek) przesuwają odtwarzanie
   (`Receiver::skip`), żeby nie zbierać opóźnienia.
 - **Utrata**: brakujące ramki to cisza (ukrywanie strat - później). Duży skok znaczników

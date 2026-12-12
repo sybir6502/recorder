@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use assert_no_alloc::assert_no_alloc;
 
-use crate::packet::{AudioChunk, AudioHeader, SampleFormat, UNKNOWN};
+use crate::packet::{AudioChunk, AudioHeader, FLAG_BLOCK_END, SampleFormat, UNKNOWN};
 use crate::*;
 
 #[global_allocator]
@@ -103,9 +103,10 @@ fn chunk(stream: u32, seq: u32, ts: u64, frames: usize, channels: usize) -> Audi
     c
 }
 
-fn simulate(net: Net, target: u32, warmup_s: f64) -> Run {
+/// `margin`: jitter margin; the buffer target adds the sender's and the receiver's block.
+fn simulate(net: Net, margin: u32, warmup_s: f64) -> Run {
     let stats = Arc::new(Stats::default());
-    let mut rx = Receiver::new(ReceiverConfig::new(2, FS, target), stats.clone());
+    let mut rx = Receiver::new(ReceiverConfig::new(2, FS, margin), stats.clone());
     let mut rng = Rng(0x1234_5678_9abc_def1);
     // Packets: (arrival time, chunk).
     let sender_rate = FS as f64 * (1.0 + net.drift);
@@ -123,6 +124,9 @@ fn simulate(net: Net, target: u32, warmup_s: f64) -> Run {
                 let arrival = ready + net.delay + rng.next() * net.jitter;
                 let ts = net.start + (m * net.send_block + f0) as u64;
                 let mut c = chunk(net.stream, seq, ts, len, 2);
+                if f0 + len == net.send_block {
+                    c.header.flags = FLAG_BLOCK_END;
+                }
                 c.arrival_ns = (arrival * 1e9) as u64;
                 packets.push((arrival, c));
             }
@@ -190,7 +194,7 @@ fn range(v: &[f64]) -> (f64, f64) {
 
 #[test]
 fn plays_a_clean_stream_accurately() {
-    let run = simulate(Net::default(), 256, 1.0);
+    let run = simulate(Net::default(), 128, 1.0);
     assert!(run.rx.is_running());
     assert_eq!(run.underruns_after_warmup, 0);
     assert!(run.worst_err < 2e-3, "error {}", run.worst_err);
@@ -207,7 +211,7 @@ fn locks_to_a_drifting_sender_clock() {
                 seconds: 60.0,
                 ..Net::default()
             },
-            256,
+            128,
             40.0,
         );
         let (lo, hi) = range(&run.ratios);
@@ -241,7 +245,7 @@ fn callback_wakeup_jitter_does_not_disturb_the_lock() {
             wakeup_jitter: 0.001,
             ..Net::default()
         },
-        256,
+        128,
         40.0,
     );
     let (lo, hi) = range(&run.ratios);
@@ -259,7 +263,7 @@ fn lost_packets_become_silence_without_resync() {
             loss: 0.01,
             ..Net::default()
         },
-        256,
+        128,
         1.0,
     );
     let s = run.stats.snapshot();
@@ -276,7 +280,7 @@ fn too_small_a_buffer_underruns_but_survives() {
             jitter: 0.004,
             ..Net::default()
         },
-        64,
+        0,
         1.0,
     );
     assert!(run.underruns_after_warmup > 0);
@@ -299,23 +303,30 @@ fn starts_over_on_a_new_stream_or_clock_jump() {
             rx.process(&mut [&mut out[..]], BLOCK, t)
         })
     };
+    // Target: margin + sender block (largest packet, no block-end flags) + our block.
+    let behind = 128 + 2 * BLOCK + interp::HALF;
     let p = play(&mut rx, &chunk(1, 0, 10_000, BLOCK, 1)).unwrap();
     assert!(
-        (p.pos - (10_000 + BLOCK - 128 - interp::HALF) as f64).abs() < 1e-3,
+        (p.pos - (10_000 + BLOCK - behind) as f64).abs() < 1e-3,
         "{}",
         p.pos
     );
     // Far ahead: resync to it.
     let p = play(&mut rx, &chunk(1, 1, 900_000, BLOCK, 1)).unwrap();
     assert!(
-        (p.pos - (900_000 + BLOCK - 128 - interp::HALF) as f64).abs() < 1e-3,
+        (p.pos - (900_000 + BLOCK - behind) as f64).abs() < 1e-3,
         "{}",
         p.pos
     );
     assert_eq!(stats.snapshot().resyncs, 1);
     // A new stream starts from scratch even with an older clock.
     let p = play(&mut rx, &chunk(2, 0, 50, BLOCK, 1)).unwrap();
-    assert_eq!(p.pos, 0.0); // clamped at the beginning of the clock
+    // Even before the sender's frame 0 (its clock may start at zero).
+    assert!(
+        (p.pos - (50.0 + BLOCK as f64 - behind as f64)).abs() < 1e-3,
+        "{}",
+        p.pos
+    );
     assert_eq!(stats.snapshot().stream, 2);
 }
 
@@ -343,10 +354,12 @@ fn late_packets_are_dropped() {
     let mut rx = Receiver::new(ReceiverConfig::new(1, FS, 128), stats.clone());
     let mut out = vec![0.0f32; BLOCK];
     rx.push(&chunk(1, 0, 10_000, BLOCK, 1));
-    for _ in 0..10 {
-        rx.process(&mut [&mut out[..]], BLOCK, 0);
+    // Past the start, where playback is placed with the output muted.
+    let mut pos = 0.0;
+    for _ in 0..300 {
+        pos = rx.process(&mut [&mut out[..]], BLOCK, 0).unwrap().pos;
     }
-    rx.push(&chunk(1, 1, 9_000, BLOCK, 1));
+    rx.push(&chunk(1, 1, pos as u64 - 500, BLOCK, 1));
     assert_eq!(stats.snapshot().late, 1);
 }
 
@@ -447,30 +460,33 @@ fn skipped_cycles_advance_playback() {
     assert_eq!(b.pos - a.pos, (4 * BLOCK) as f64);
 }
 
-/// Large blocks split into several packets, at every phase between the sender's and
-/// the receiver's callbacks: the start must not leave an offset the slow rate loop
-/// would need many seconds to remove (it used to sit at the ppm limit).
+/// Blocks of any size, split into several packets, at every phase between the sender's
+/// and the receiver's callbacks: the target follows both block sizes by itself and the
+/// start leaves no offset the slow rate loop would need many seconds to remove.
 #[test]
-fn large_blocks_lock_at_any_phase() {
-    for (blk, target) in [(128usize, 480u32), (1024, 2400)] {
+fn any_block_sizes_lock_at_any_phase() {
+    let margin = 96;
+    for (send, recv) in [(128, 128), (1024, 1024), (256, 1024), (1024, 128)] {
         for phase in [0.0, 0.25, 0.5, 0.75, 0.99] {
             let run = simulate(
                 Net {
-                    send_block: blk,
-                    packet: 170.min(blk),
-                    recv_block: blk,
+                    send_block: send,
+                    packet: 170.min(send),
+                    recv_block: recv,
                     jitter: 0.0002,
-                    delay: 0.0001 + phase * blk as f64 / FS as f64,
+                    delay: 0.0001 + phase * send.max(recv) as f64 / FS as f64,
                     seconds: 10.0,
                     ..Net::default()
                 },
-                target,
+                margin,
                 2.0,
             );
             let s = run.stats.snapshot();
+            let target = (margin as usize + send + recv) as f64;
             let (lo, hi) = range(&run.ratios);
             let (flo, fhi) = range(&run.fills);
-            let ctx = format!("block {blk}, phase {phase}");
+            let ctx = format!("blocks {send}/{recv}, phase {phase}");
+            assert_eq!(s.target as f64, target, "{ctx}");
             assert_eq!(run.underruns_after_warmup, 0, "{ctx}");
             assert_eq!((s.late, s.resyncs), (0, 0), "{ctx}");
             assert!(
@@ -478,9 +494,76 @@ fn large_blocks_lock_at_any_phase() {
                 "{ctx}: ratio {lo}..{hi}"
             );
             assert!(
-                flo >= target as f64 - 10.0 && fhi <= target as f64 + 10.0,
+                flo >= target - 10.0 && fhi <= target + 10.0,
                 "{ctx}: fill {flo}..{fhi}"
             );
+            assert!(run.worst_err < 2e-3, "{ctx}: error {}", run.worst_err);
         }
     }
+}
+
+/// A sender clock starting at zero (as lanbridge's does): playback starts before frame 0
+/// and must not be clamped there, which used to leave it too close to the data.
+#[test]
+fn sender_clock_starting_at_zero() {
+    let run = simulate(
+        Net {
+            start: 0,
+            send_block: 128,
+            recv_block: 128,
+            packet: 128,
+            ..Net::default()
+        },
+        96,
+        // Right after the muted start window.
+        0.3,
+    );
+    assert_eq!(run.underruns_after_warmup, 0);
+    let (lo, hi) = range(&run.ratios);
+    assert!(lo > 1.0 - 50e-6 && hi < 1.0 + 50e-6, "ratio {lo}..{hi}");
+}
+
+/// PipeWire changes the quantum while running: the receiver moves to the new target
+/// within a moment instead of underrunning (or lagging) while the rate loop catches up.
+#[test]
+fn follows_a_block_size_change() {
+    let stats = Arc::new(Stats::default());
+    let margin = 96u32;
+    let mut rx = Receiver::new(ReceiverConfig::new(1, FS, margin), stats.clone());
+    let mut out = vec![0.0f32; 1024];
+    let mut ts = 1_000_000u64;
+    let mut seq = 0;
+    let mut t_ns = 0u64;
+    let mut underruns = Vec::new();
+    for (block, seconds) in [(128usize, 3.0), (1024, 3.0), (256, 3.0)] {
+        let before = stats.snapshot().underrun_frames;
+        for _ in 0..(seconds * FS as f64 / block as f64) as usize {
+            t_ns += (block as u64 * 1_000_000_000) / FS as u64;
+            // The block arrives as packets of up to 256 frames.
+            for f0 in (0..block).step_by(256) {
+                let len = 256.min(block - f0);
+                let mut c = chunk(1, seq, ts + f0 as u64, len, 1);
+                if f0 + len == block {
+                    c.header.flags = FLAG_BLOCK_END;
+                }
+                c.arrival_ns = t_ns + 100_000;
+                seq += 1;
+                assert_no_alloc(|| rx.push(&c));
+            }
+            ts += block as u64;
+            assert_no_alloc(|| {
+                rx.process(&mut [&mut out[..block]], block, t_ns + 200_000);
+            });
+        }
+        let s = stats.snapshot();
+        assert_eq!(
+            s.target,
+            (margin as usize + 2 * block) as i64,
+            "block {block}"
+        );
+        assert!((s.fill - s.target).abs() <= 10, "block {block}: {s:?}");
+        underruns.push(s.underrun_frames - before);
+    }
+    assert_eq!(underruns, [0, 0, 0]);
+    assert_eq!(stats.snapshot().late, 0);
 }

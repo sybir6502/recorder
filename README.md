@@ -34,14 +34,18 @@ Komputer B (192.168.1.20) odwrotnie:
 pw-jack target/release/lanbridge --send 192.168.1.10:9500 --inputs 2
 ```
 
-Opcje: `--listen 0.0.0.0:9500` (adres odbioru), `--outputs 2`, `--buffer-ms 4` (bufor
-odbioru - zwiększ przy brakach ramek albo na Wi-Fi), `--format f32|s24`,
+Bufor odbioru mostek dobiera sam do kwantu JACK obu stron (także gdy PipeWire zmieni go
+w trakcie). Opcje: `--listen 0.0.0.0:9500` (adres odbioru), `--outputs 2`, `--buffer-ms 2`
+(zapas na wahania sieci; na Wi-Fi 20-30), `--format f32|s24`,
 `--latency <próbki>` (opóźnienie wejście+wyjście do pola `heard`; domyślnie wg JACK),
 `--name`, `--no-connect`, `--quiet`.
 
-Co sekundę mostek wypisuje: pakiety/s i pasmo, wypełnienie bufora, różnicę zegarów kart
-(ppm), zgubione i spóźnione pakiety, braki ramek, ponowne synchronizacje, RTT i xruny.
+Co sekundę mostek wypisuje: pakiety/s i pasmo, wypełnienie bufora i jego cel, różnicę
+zegarów kart (ppm), zgubione i spóźnione pakiety, braki ramek, ponowne synchronizacje, RTT
+i xruny. Przez pierwsze 0,25 s po przyjściu strumienia wyjście jest wyciszone (ustawianie
+bufora).
 Przy stałym `braki` i `resync` (nie rosną) połączenie jest czyste.
 
-Wskazówki: kabel zamiast Wi-Fi, ten sam rozmiar bufora i częstotliwość (np. 48 kHz,
-64-128 ramek) na obu komputerach; częstotliwości muszą być równe (mostek ostrzega).
+Wskazówki: kabel zamiast Wi-Fi, mały kwant (np. 48 kHz, 64-128 ramek); częstotliwości na
+obu komputerach muszą być równe (mostek ostrzega). Obie strony muszą mieć tę samą wersję
+protokołu (pakiety innej wersji są odrzucane).

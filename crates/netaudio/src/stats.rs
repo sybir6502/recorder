@@ -29,6 +29,8 @@ pub struct Stats {
     pub underrun_frames: AtomicU64,
     /// Smoothed buffer fill, frames.
     pub fill: AtomicI64,
+    /// Buffer target: jitter margin + sender block + receiver block, frames.
+    pub target: AtomicI64,
     /// Playback rate deviation, parts per billion (sender clock vs. ours).
     pub ratio_ppb: AtomicI64,
     /// Current stream id (0 = idle).
@@ -54,6 +56,7 @@ pub struct StatsSnapshot {
     pub resyncs: u64,
     pub underrun_frames: u64,
     pub fill: i64,
+    pub target: i64,
     pub ratio_ppb: i64,
     pub stream: u64,
     pub rate: u64,
@@ -76,6 +79,7 @@ impl Stats {
             resyncs: self.resyncs.load(Relaxed),
             underrun_frames: self.underrun_frames.load(Relaxed),
             fill: self.fill.load(Relaxed),
+            target: self.target.load(Relaxed),
             ratio_ppb: self.ratio_ppb.load(Relaxed),
             stream: self.stream.load(Relaxed),
             rate: self.rate.load(Relaxed),
