@@ -7,12 +7,16 @@ recordera; realizator nagrywa 16 ścieżek, miksuje i odsyła każdemu jego miks
 Status: **etap 7c** - protokół audio (`crates/netaudio`), mostek JACK ↔ sieć
 (`crates/lanbridge`), DSP i efekty (`crates/dsp`), silnik nagrywania, odtwarzania
 i miksera (`crates/engine`) oraz aplikacja `recorder` z konsolą, odsłuchami muzyków
-i osią czasu do wstępnej edycji. Dalej: eksport miksu do pliku (7d). Założenia i plan: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
+i osią czasu do wstępnej edycji (bloki, kopie i nazwy ścieżek, etykiety), projekty
+wybierane w oknie. Dalej: eksport miksu do pliku (7d).
+Założenia i plan: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
 protokół: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## Wymagania
 
-Rust (stable), nagłówki JACK (`libjack-jackd2-dev`) i `pipewire-jack`.
+Rust (stable), nagłówki JACK (`libjack-jackd2-dev`) i `pipewire-jack`. Okno wyboru
+katalogu w recorderze korzysta z portalu pulpitu (`xdg-desktop-portal`, w Ubuntu jest
+domyślnie).
 
 ## lanbridge
 

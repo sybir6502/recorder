@@ -135,7 +135,7 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
 | `crates/lanbridge` | mostek JACK ↔ sieć: dowolny program jako węzeł | etap 4 |
 | `crates/dsp` | korektor, limiter, rampy, bramka, kompresor, echo, pogłos (`fundsp`); bez JACK | etap 5 |
 | `crates/engine` | ścieżki, nagrywanie, odtwarzanie (czytnik), wstawki, mikser, efekty, odsłuchy, transport; bez JACK, testy offline | etap 7 |
-| `crates/recorder` | aplikacja: JACK, odbiorniki sieciowe, sesje, okno (egui): transport, wstawka, konsola, korektor, efekty, oś czasu z edycją i etykietami | etap 7 |
+| `crates/recorder` | aplikacja: JACK, odbiorniki sieciowe, sesje, okno (egui): projekty, transport, wstawka, konsola, korektor, efekty, oś czasu z edycją, etykietami, kopiami i nazwami ścieżek | etap 7 |
 
 ## Etapy
 
@@ -277,8 +277,10 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
      ✅ Testy: bloki obok siebie i na wierzchu, przesunięcie (też poza początek pliku),
      kopiowanie i wklejanie na inną ścieżkę, podział bez przejścia, wycinanie
      i przycinanie zakresu na kilku ścieżkach, krawędzie w granicach nagrania, zamiana
-     starego formatu sesji, etykiety, kopia ścieżki i jej usunięcie, nazwy ścieżek; w oknie: wszystkie operacje i zrzuty widoku
-     (wywołane skryptem).
+     starego formatu sesji, etykiety, kopia ścieżki i jej usunięcie, nazwy ścieżek,
+     pamięć ostatnich projektów, nazwa i miejsce nowego projektu; w oknie: operacje
+     i zrzuty widoku wywołane skryptem, także start bez projektu i zmiana projektu
+     (bez systemowego okna wyboru katalogu).
    - 7d. Eksport miksu do pliku.
    - 7e. NACK: bezstratne uzupełnianie nagrań z sieci.
 8. (Do decyzji po próbie w LAN) Prosty program dla muzyka w osobnym repozytorium, na
