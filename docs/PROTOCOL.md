@@ -97,7 +97,7 @@ Pakiet o złej długości, nazwie dłuższej niż pole albo niepoprawnym UTF-8 j
 ### Transport (`kind` = 8) - stan magnetofonu
 
 Recorder → węzeł (na ten sam adres co Tracks), przy każdej zmianie i co 0,5 s: `flags`
-(u8: bit 0 - odtwarza, bit 1 - nagrywa), `position` (u64, pozycja na osi czasu w ramkach),
+(u8: bit 0 - odtwarza, bit 1 - nagrywa; nagrywanie ma też bit 0), `position` (u64, pozycja na osi czasu w ramkach),
 `rate` (u32, Hz). Razem 25 bajtów. Węzeł pokazuje z tego lampkę nagrywania i zegar
 (między wiadomościami może liczyć czas sam, gdy recorder odtwarza).
 

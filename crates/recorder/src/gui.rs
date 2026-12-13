@@ -712,7 +712,8 @@ impl Gui<'_> {
             flags |= netaudio::TRANSPORT_PLAYING;
         }
         if self.recording() {
-            flags |= netaudio::TRANSPORT_RECORDING;
+            // Recording plays the timeline too.
+            flags |= netaudio::TRANSPORT_RECORDING | netaudio::TRANSPORT_PLAYING;
         }
         let t = netaudio::Transport {
             flags,
