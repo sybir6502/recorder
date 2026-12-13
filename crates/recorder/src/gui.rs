@@ -1,7 +1,7 @@
 //! Window: transport and status at the top, the console (16 channel strips and the master)
 //! in the middle and the equaliser of the selected strip at the bottom.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,7 @@ use engine::{
 };
 
 use crate::NetLink;
+use crate::project::{self, Config};
 use crate::session::{Punch, PunchRange, Region, Session, Take};
 
 mod timeline;
@@ -164,6 +165,12 @@ struct Gui<'a> {
     confirm_clear: bool,
     /// The track being renamed and the name typed so far.
     rename: Option<Rename>,
+    /// Remembered projects, for the project menu.
+    config: &'a Config,
+    /// The new-project form, while it is open.
+    project_form: Option<project::Form>,
+    /// The project to open next (the program restarts with it).
+    switch: &'a std::cell::RefCell<Option<PathBuf>>,
     /// What the window shows below the transport.
     mode: Mode,
     tl: timeline::State,
@@ -189,7 +196,7 @@ struct Gui<'a> {
 }
 
 /// The window icon (X11; on Wayland the desktop uses the icon of `recorder.desktop`).
-fn icon() -> egui::IconData {
+pub(crate) fn icon() -> egui::IconData {
     eframe::icon_data::from_png_bytes(include_bytes!("../assets/recorder-256.png"))
         .unwrap_or_default()
 }
@@ -201,9 +208,10 @@ pub fn run(
     links: Vec<NetLink>,
     control: &mut Control,
     session: &mut Session,
-    dir: &Path,
+    (dir, config): (&Path, &Config),
     latency: &dyn Fn(usize) -> u32,
-) -> Result<()> {
+) -> Result<Option<PathBuf>> {
+    let switch = std::cell::RefCell::new(None);
     let title = format!(
         "recorder - {}",
         dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy()
@@ -221,7 +229,7 @@ pub fn run(
     let playable_base = session.takes.iter().map(|t| t.number).max().unwrap_or(0);
     let message = if view.created {
         format!(
-            "Nowa sesja: przypisanie wejść w {}",
+            "Nowy projekt: przypisanie wejść w {}",
             dir.join(crate::session::FILE).display()
         )
     } else {
@@ -259,6 +267,9 @@ pub fn run(
                 last_recorded: 0,
                 confirm_clear: false,
                 rename: None,
+                config,
+                project_form: None,
+                switch: &switch,
                 mode: Mode::Console,
                 tl: timeline::State::new(),
                 relocate: false,
@@ -281,7 +292,8 @@ pub fn run(
     if *session != before {
         session.save(dir)?;
     }
-    result
+    result?;
+    Ok(switch.take())
 }
 
 impl Gui<'_> {
@@ -335,6 +347,95 @@ impl Gui<'_> {
                 format!("{t}\n{source}\nDwuklik: zmień nazwę")
             }
             _ => format!("{source}\nDwuklik: nadaj nazwę"),
+        }
+    }
+
+    /// Opens project `dir` instead of this one: the session is saved and the program
+    /// starts again with it.
+    fn switch_project(&mut self, ctx: &egui::Context, dir: PathBuf) {
+        if self.take.is_some() || self.recording() {
+            self.message = "Najpierw zatrzymaj nagrywanie".into();
+            return;
+        }
+        if dir == self.dir {
+            return;
+        }
+        *self.switch.borrow_mut() = Some(dir);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// The project menu: new, open, recent.
+    fn project_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Nowy projekt…").clicked() {
+            self.project_form = Some(project::Form::new());
+            ui.close();
+        }
+        if ui.button("Otwórz projekt…").clicked() {
+            ui.close();
+            if let Some(dir) = rfd::FileDialog::new()
+                .set_title("Otwórz projekt (katalog z session.json)")
+                .set_directory(self.dir.parent().unwrap_or(self.dir))
+                .pick_folder()
+            {
+                if project::is_project(&dir) {
+                    self.switch_project(ui.ctx(), dir);
+                } else {
+                    self.message = format!(
+                        "{} nie jest projektem recordera (brak session.json)",
+                        dir.display()
+                    );
+                }
+            }
+        }
+        let recent: Vec<PathBuf> = self
+            .config
+            .recent_projects()
+            .filter(|p| p.as_path() != self.dir)
+            .cloned()
+            .collect();
+        if !recent.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("Ostatnie").weak());
+            for p in recent {
+                if ui
+                    .button(project::project_name(&p))
+                    .on_hover_text(p.display().to_string())
+                    .clicked()
+                {
+                    ui.close();
+                    self.switch_project(ui.ctx(), p);
+                }
+            }
+        }
+    }
+
+    /// The new-project form over the window.
+    fn project_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut form) = self.project_form.take() else {
+            return;
+        };
+        let mut choice = None;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::unique("new-project")).show(ctx, |ui| {
+            ui.set_width(480.0);
+            choice = form.ui(ui, self.config, Some(self.dir));
+            ui.add_space(8.0);
+            if ui.button("Anuluj").clicked() {
+                cancel = true;
+            }
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        match choice {
+            Some(c) => match project::chosen_dir(c) {
+                Ok(dir) => self.switch_project(ctx, dir),
+                Err(e) => {
+                    self.message = format!("Nie udało się utworzyć projektu: {e:#}");
+                }
+            },
+            None if !cancel => self.project_form = Some(form),
+            None => {}
         }
     }
 
@@ -1050,14 +1151,19 @@ impl Gui<'_> {
                     ui.label(format!("podejść: {}", self.session.takes.len()));
                 }
                 ui.horizontal(|ui| {
+                    ui.menu_button(
+                        RichText::new(project::project_name(self.dir)).small(),
+                        |ui| self.project_menu(ui),
+                    )
+                    .response
+                    .on_hover_text(format!(
+                        "Projekt: {}\nKliknij: nowy, otwórz, ostatnie",
+                        self.dir.display()
+                    ));
                     ui.label(
-                        RichText::new(format!(
-                            "{}  ·  {} Hz",
-                            self.dir.display(),
-                            self.view.sample_rate
-                        ))
-                        .small()
-                        .weak(),
+                        RichText::new(format!("{} Hz", self.view.sample_rate))
+                            .small()
+                            .weak(),
                     );
                     let r = ui
                         .small_button("Wyczyść…")
@@ -1645,6 +1751,7 @@ impl eframe::App for Gui<'_> {
 
         self.clear_dialog(&ctx);
         self.rename_dialog(&ctx);
+        self.project_dialog(&ctx);
         egui::Panel::top("transport").show(ui, |ui| {
             ui.add_space(6.0);
             self.transport(ui);

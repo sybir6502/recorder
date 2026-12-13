@@ -69,18 +69,28 @@ protokołu (pakiety innej wersji są odrzucane).
 Nagrywa i miksuje do 16 ścieżek z wejść karty i z sieci (od `lanbridge` albo loopera):
 
 ```bash
-pw-jack target/release/recorder ~/Nagrania/proba
+pw-jack target/release/recorder
 ```
 
-Opcje: `--name`, `--no-connect`.
+Bez parametru recorder otwiera ostatni projekt (zapamiętany w
+`~/.config/recorder/config.json`), a gdy go nie ma - okno nowego projektu: nazwa, miejsce
+(domyślnie `~/Nagrania`, „Wybierz…” otwiera okno wyboru katalogu), lista ostatnich projektów
+i „Otwórz istniejący…”. Projekt to katalog z nagraniami i plikiem `session.json`. Katalog
+można też podać wprost: `pw-jack target/release/recorder ~/Nagrania/proba`.
+
+W programie przycisk z nazwą projektu (pod zegarem) otwiera menu: „Nowy projekt…”, „Otwórz
+projekt…” i ostatnie projekty. Zmiana projektu zapisuje bieżący i uruchamia recorder od nowa
+z wybranym (krótka przerwa w dźwięku; w czasie nagrywania nie da się zmienić projektu).
+
+Opcje: `--name` (nazwa klienta JACK), `--no-connect`.
 
 Ikona okna (konsoleta z przyciskiem nagrywania, `crates/recorder/assets/`): pod X11 pokazuje
 się sama, a pod Waylandem pulpit bierze ją z pliku `recorder.desktop` - instaluje go raz
 `crates/recorder/assets/install-icon.sh` (do `~/.local/share`).
 
-### Sesja
+### Sesja (projekt)
 
-Katalog sesji powstaje sam, razem z plikiem `session.json`; miks, efekty, odsłuchy,
+Katalog projektu powstaje sam, razem z plikiem `session.json`; miks, efekty, odsłuchy,
 bloki na osi czasu i etykiety zapisują się w nim same. Domyślnie ścieżki 1-2 to pierwsze
 wejścia karty, a ścieżki 3-10 to strumienie stereo z sieci: port 9501 → ścieżki 3-4,
 9502 → 5-6, 9503 → 7-8, 9504 → 9-10. Muzyk wysyła więc na `adres-recordera:9501` itd.,
@@ -92,7 +102,7 @@ gotowe do otwarcia w DAW). Nagrania są „suche” (przed miksem) i wyrównane 
 względem tego, co słyszał, bez względu na opóźnienie sieci. Edycja na osi czasu nie
 zmienia plików.
 
-Przycisk „Wyczyść…” obok nazwy sesji zaczyna ją od nowa (po potwierdzeniu): nagrania
+Przycisk „Wyczyść…” obok nazwy projektu zaczyna go od nowa (po potwierdzeniu): nagrania
 trafiają do kosza, skąd można je odzyskać, a miks, efekty, odsłuchy, zakres wstawki,
 bloki i etykiety wracają do domyślnych, numeracja podejść zaczyna się od 1. Przypisanie
 wejść zostaje.

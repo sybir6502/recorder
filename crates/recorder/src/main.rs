@@ -3,6 +3,7 @@
 //! from its window.
 
 mod gui;
+mod project;
 mod session;
 
 use std::net::{SocketAddr, UdpSocket};
@@ -33,8 +34,9 @@ const MAX_SLOTS: usize = 64;
 #[derive(Parser)]
 #[command(version, about = "Wielościeżkowy magnetofon dla zespołu w sieci LAN")]
 struct Args {
-    /// Katalog sesji (tworzony, jeśli nie istnieje; ustawienia w session.json).
-    session: PathBuf,
+    /// Katalog projektu (tworzony, jeśli nie istnieje; ustawienia w session.json).
+    /// Bez niego: ostatni projekt albo okno tworzenia nowego.
+    session: Option<PathBuf>,
     /// Nazwa klienta JACK.
     #[arg(long, default_value = "recorder")]
     name: String,
@@ -75,7 +77,21 @@ pub struct NetLink {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let (mut session, created) = Session::open(&args.session)?;
+    let mut config = project::Config::load();
+    let dir = match args.session.clone().or_else(|| config.last_project()) {
+        Some(dir) => dir,
+        None => match project::choose(&config)? {
+            // The window's event loop cannot start twice: run again with the project.
+            Some(dir) => {
+                remember(&mut config, &dir);
+                return Err(project::restart(&dir, &args.name, args.no_connect));
+            }
+            None => return Ok(()),
+        },
+    };
+    let session_dir = std::path::absolute(&dir).unwrap_or(dir);
+    let (mut session, created) = Session::open(&session_dir)?;
+    remember(&mut config, &session_dir);
     let slots = session.slots();
     if slots.len() > MAX_SLOTS {
         bail!("najwyżej {MAX_SLOTS} wejść");
@@ -190,7 +206,7 @@ fn main() -> Result<()> {
     } = engine::new(engine::Config {
         // Continue the session's numbering: never overwrite an earlier take.
         first_take: session.takes.iter().map(|t| t.number).max().unwrap_or(0) + 1,
-        ..engine::Config::new(sample_rate, slots.len(), args.session.clone())
+        ..engine::Config::new(sample_rate, slots.len(), session_dir.clone())
     });
     for (track, slot) in session.track_slots().iter().enumerate() {
         control.send(engine::Command::Assign {
@@ -215,7 +231,7 @@ fn main() -> Result<()> {
     threads.push(writer.spawn(stop.clone())?);
     threads.push(reader.spawn(stop.clone())?);
     let playable = session.takes.iter().map(|t| t.number).max().unwrap_or(0);
-    control.set_clips(&session.engine_clips(&args.session, playable, sample_rate));
+    control.set_clips(&session.engine_clips(&session_dir, playable, sample_rate));
 
     let mut last: Option<(u32, u64)> = None; // frame time and length of the previous cycle
     let mut clock = 0u64; // JACK frame time extended to 64 bits: the monitor mixes' clock
@@ -345,7 +361,7 @@ fn main() -> Result<()> {
         links,
         &mut control,
         &mut session,
-        &args.session,
+        (&session_dir, &config),
         &|i| latency(i),
     );
 
@@ -355,7 +371,21 @@ fn main() -> Result<()> {
     for t in threads {
         let _ = t.join();
     }
-    result
+    match result? {
+        Some(next) => {
+            remember(&mut config, &next);
+            Err(project::restart(&next, &args.name, args.no_connect))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Notes the project opened; the program works on without it.
+fn remember(config: &mut project::Config, dir: &std::path::Path) {
+    config.remember(dir);
+    if let Err(e) = config.save() {
+        eprintln!("nie zapisano konfiguracji: {e:#}");
+    }
 }
 
 /// Connects local inputs (their `connect` port, else the next physical capture port) and

@@ -117,6 +117,16 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
   (`engine::read_peaks`, czytane w tle), powiększenie do 4 ramek na piksel. Zmiana osi
   w trakcie odtwarzania przeładowuje nagrania i gra dalej od tego samego miejsca.
 
+## Projekty
+
+Projekt to katalog sesji (`session.json`, `take-NNN/`). `recorder/src/project.rs`
+pamięta ostatni i ostatnio otwierane projekty w `~/.config/recorder/config.json` (albo
+`$XDG_CONFIG_HOME`). Bez parametru program otwiera ostatni projekt, a gdy go nie ma -
+okno nowego projektu (wybór katalogu przez portal pulpitu, biblioteka `rfd`). Zmiana
+projektu w trakcie pracy zapisuje sesję, zatrzymuje silnik i zastępuje proces nowym
+(`exec`) z wybranym katalogiem: każdy projekt może mieć inne wejścia i porty sieciowe,
+a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
+
 ## Crate'y
 
 | Crate | Rola | Stan |
@@ -259,6 +269,7 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
        wytnij, kopiuj, podziel na granicach, ustaw jako zakres wstawki.
      - Powiększanie do milisekund, wysokość wierszy.
      - Etykiety tekstowe w miejscu ścieżki.
+     - Projekty: ostatni otwierany sam, okno nowego projektu, zmiana projektu z menu.
      - Własne nazwy ścieżek (także w liście ścieżek wysyłanej muzykom).
      - Kopia ścieżki na wolną ścieżkę bez wejścia (bloki, etykiety, ustawienia paska
        i wysyłki odsłuchów); kopia tylko do edycji, bez nagrywania.
