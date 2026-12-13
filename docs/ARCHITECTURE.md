@@ -108,13 +108,24 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
   podejście jeszcze raz). Kolejne kawałki tego samego nagrania (podzielony blok) idą
   do silnika jako jeden odcinek, bez przejścia. `labels`: etykiety (ścieżka, położenie,
   tekst), niezależne od bloków. `copy_of`: ścieżki będące kopią innej (numer oryginału);
-  kopia leży na ścieżce bez wejścia, jej bloki wskazują pliki oryginału (`source`). `punch`: zakres wstawki. Starsze pliki sesji (`clips`)
+  kopia leży na ścieżce bez wejścia, jej bloki wskazują pliki oryginału (`source`).
+  `names`: własne nazwy ścieżek (przed nazwą wejścia albo muzyka). `punch`: zakres wstawki. Starsze pliki sesji (`clips`)
   zamieniają się w bloki przy otwarciu.
 - **Wstawka** (punch-in): nagrywanie rusza 2 s przed zakresem i kończy 0,5 s po nim;
   powstaje blok z zakresem `trim` na wierzchu, a plik ma zapas na przejścia.
 - **Widok** (`recorder/src/gui/timeline.rs`): fala ze szczytów co 32 próbki
   (`engine::read_peaks`, czytane w tle), powiększenie do 4 ramek na piksel. Zmiana osi
   w trakcie odtwarzania przeładowuje nagrania i gra dalej od tego samego miejsca.
+
+## Projekty
+
+Projekt to katalog sesji (`session.json`, `take-NNN/`). `recorder/src/project.rs`
+pamięta ostatni i ostatnio otwierane projekty w `~/.config/recorder/config.json` (albo
+`$XDG_CONFIG_HOME`). Bez parametru program otwiera ostatni projekt, a gdy go nie ma -
+okno nowego projektu (wybór katalogu przez portal pulpitu, biblioteka `rfd`). Zmiana
+projektu w trakcie pracy zapisuje sesję, zatrzymuje silnik i zastępuje proces nowym
+(`exec`) z wybranym katalogiem: każdy projekt może mieć inne wejścia i porty sieciowe,
+a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
 
 ## Crate'y
 
@@ -124,7 +135,7 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
 | `crates/lanbridge` | mostek JACK ↔ sieć: dowolny program jako węzeł | etap 4 |
 | `crates/dsp` | korektor, limiter, rampy, bramka, kompresor, echo, pogłos (`fundsp`); bez JACK | etap 5 |
 | `crates/engine` | ścieżki, nagrywanie, odtwarzanie (czytnik), wstawki, mikser, efekty, odsłuchy, transport; bez JACK, testy offline | etap 7 |
-| `crates/recorder` | aplikacja: JACK, odbiorniki sieciowe, sesje, okno (egui): transport, wstawka, konsola, korektor, efekty, oś czasu z edycją i etykietami | etap 7 |
+| `crates/recorder` | aplikacja: JACK, odbiorniki sieciowe, sesje, okno (egui): projekty, transport, wstawka, konsola, korektor, efekty, oś czasu z edycją, etykietami, kopiami i nazwami ścieżek | etap 7 |
 
 ## Etapy
 
@@ -258,14 +269,18 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
        wytnij, kopiuj, podziel na granicach, ustaw jako zakres wstawki.
      - Powiększanie do milisekund, wysokość wierszy.
      - Etykiety tekstowe w miejscu ścieżki.
+     - Projekty: ostatni otwierany sam, okno nowego projektu, zmiana projektu z menu.
+     - Własne nazwy ścieżek (także w liście ścieżek wysyłanej muzykom).
      - Kopia ścieżki na wolną ścieżkę bez wejścia (bloki, etykiety, ustawienia paska
        i wysyłki odsłuchów); kopia tylko do edycji, bez nagrywania.
      - „Wyczyść…”: sesja od nowa, nagrania do kosza (`gio trash`), numeracja od 1.
      ✅ Testy: bloki obok siebie i na wierzchu, przesunięcie (też poza początek pliku),
      kopiowanie i wklejanie na inną ścieżkę, podział bez przejścia, wycinanie
      i przycinanie zakresu na kilku ścieżkach, krawędzie w granicach nagrania, zamiana
-     starego formatu sesji, etykiety, kopia ścieżki i jej usunięcie; w oknie: wszystkie operacje i zrzuty widoku
-     (wywołane skryptem).
+     starego formatu sesji, etykiety, kopia ścieżki i jej usunięcie, nazwy ścieżek,
+     pamięć ostatnich projektów, nazwa i miejsce nowego projektu; w oknie: operacje
+     i zrzuty widoku wywołane skryptem, także start bez projektu i zmiana projektu
+     (bez systemowego okna wyboru katalogu).
    - 7d. Eksport miksu do pliku.
    - 7e. NACK: bezstratne uzupełnianie nagrań z sieci.
 8. (Do decyzji po próbie w LAN) Prosty program dla muzyka w osobnym repozytorium, na

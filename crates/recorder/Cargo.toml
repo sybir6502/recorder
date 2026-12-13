@@ -12,6 +12,7 @@ eframe = { version = "0.37.0", default-features = false, features = ["default_fo
 engine = { path = "../engine", features = ["serde"] }
 jack = "0.14.0"
 netaudio = { path = "../netaudio" }
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal", "pollster"] }
 rtrb = "0.4.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

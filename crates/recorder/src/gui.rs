@@ -1,7 +1,7 @@
 //! Window: transport and status at the top, the console (16 channel strips and the master)
 //! in the middle and the equaliser of the selected strip at the bottom.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,7 @@ use engine::{
 };
 
 use crate::NetLink;
+use crate::project::{self, Config};
 use crate::session::{Punch, PunchRange, Region, Session, Take};
 
 mod timeline;
@@ -78,6 +79,13 @@ struct Pending {
     started: bool,
     /// A punch-in: its range and what it is laid over.
     punch: Option<Punch>,
+}
+
+/// A track name being edited.
+struct Rename {
+    track: usize,
+    text: String,
+    focus: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,6 +163,14 @@ struct Gui<'a> {
     last_recorded: u32,
     /// The "clear the session?" dialog is open.
     confirm_clear: bool,
+    /// The track being renamed and the name typed so far.
+    rename: Option<Rename>,
+    /// Remembered projects, for the project menu.
+    config: &'a Config,
+    /// The new-project form, while it is open.
+    project_form: Option<project::Form>,
+    /// The project to open next (the program restarts with it).
+    switch: &'a std::cell::RefCell<Option<PathBuf>>,
     /// What the window shows below the transport.
     mode: Mode,
     tl: timeline::State,
@@ -180,7 +196,7 @@ struct Gui<'a> {
 }
 
 /// The window icon (X11; on Wayland the desktop uses the icon of `recorder.desktop`).
-fn icon() -> egui::IconData {
+pub(crate) fn icon() -> egui::IconData {
     eframe::icon_data::from_png_bytes(include_bytes!("../assets/recorder-256.png"))
         .unwrap_or_default()
 }
@@ -192,9 +208,10 @@ pub fn run(
     links: Vec<NetLink>,
     control: &mut Control,
     session: &mut Session,
-    dir: &Path,
+    (dir, config): (&Path, &Config),
     latency: &dyn Fn(usize) -> u32,
-) -> Result<()> {
+) -> Result<Option<PathBuf>> {
+    let switch = std::cell::RefCell::new(None);
     let title = format!(
         "recorder - {}",
         dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy()
@@ -212,7 +229,7 @@ pub fn run(
     let playable_base = session.takes.iter().map(|t| t.number).max().unwrap_or(0);
     let message = if view.created {
         format!(
-            "Nowa sesja: przypisanie wejść w {}",
+            "Nowy projekt: przypisanie wejść w {}",
             dir.join(crate::session::FILE).display()
         )
     } else {
@@ -249,6 +266,10 @@ pub fn run(
                 written_seen: 0,
                 last_recorded: 0,
                 confirm_clear: false,
+                rename: None,
+                config,
+                project_form: None,
+                switch: &switch,
                 mode: Mode::Console,
                 tl: timeline::State::new(),
                 relocate: false,
@@ -271,7 +292,8 @@ pub fn run(
     if *session != before {
         session.save(dir)?;
     }
-    result
+    result?;
+    Ok(switch.take())
 }
 
 impl Gui<'_> {
@@ -294,12 +316,189 @@ impl Gui<'_> {
         self.view.labels[track].clone()
     }
 
-    /// What a track shows as its name: its input, or the track it is a copy of.
+    /// What a track shows as its name: the name given to it, its input (or musician), or
+    /// the track it is a copy of.
     fn track_title(&self, track: usize) -> Option<String> {
+        if let Some(name) = self.session.names.get(track).cloned().flatten() {
+            return Some(name);
+        }
         self.track_label(track).or_else(|| {
             let of = self.session.copy_of.get(track).copied().flatten()?;
-            Some(format!("kopia {of}"))
+            Some(match self.session.names.get(of - 1).cloned().flatten() {
+                Some(name) => format!("{name} (kopia)"),
+                None => format!("kopia {of}"),
+            })
         })
+    }
+
+    /// Hover text of a track's name: its name, where its sound comes from and how to
+    /// rename it.
+    fn track_hover(&self, track: usize) -> String {
+        let title = self.track_title(track);
+        let source = match (self.track_label(track), self.session.copy_of[track]) {
+            (Some(l), _) => format!("wejście: {l}"),
+            (None, Some(of)) => {
+                format!("kopia ścieżki {of} - bez wejścia, więc się nie nagrywa")
+            }
+            (None, None) => "bez wejścia (session.json)".into(),
+        };
+        match title {
+            Some(t) if self.session.names[track].is_some() => {
+                format!("{t}\n{source}\nDwuklik: zmień nazwę")
+            }
+            _ => format!("{source}\nDwuklik: nadaj nazwę"),
+        }
+    }
+
+    /// Opens project `dir` instead of this one: the session is saved and the program
+    /// starts again with it.
+    fn switch_project(&mut self, ctx: &egui::Context, dir: PathBuf) {
+        if self.take.is_some() || self.recording() {
+            self.message = "Najpierw zatrzymaj nagrywanie".into();
+            return;
+        }
+        if dir == self.dir {
+            return;
+        }
+        *self.switch.borrow_mut() = Some(dir);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// The project menu: new, open, recent.
+    fn project_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Nowy projekt…").clicked() {
+            self.project_form = Some(project::Form::new());
+            ui.close();
+        }
+        if ui.button("Otwórz projekt…").clicked() {
+            ui.close();
+            if let Some(dir) = rfd::FileDialog::new()
+                .set_title("Otwórz projekt (katalog z session.json)")
+                .set_directory(self.dir.parent().unwrap_or(self.dir))
+                .pick_folder()
+            {
+                if project::is_project(&dir) {
+                    self.switch_project(ui.ctx(), dir);
+                } else {
+                    self.message = format!(
+                        "{} nie jest projektem recordera (brak session.json)",
+                        dir.display()
+                    );
+                }
+            }
+        }
+        let recent: Vec<PathBuf> = self
+            .config
+            .recent_projects()
+            .filter(|p| p.as_path() != self.dir)
+            .cloned()
+            .collect();
+        if !recent.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("Ostatnie").weak());
+            for p in recent {
+                if ui
+                    .button(project::project_name(&p))
+                    .on_hover_text(p.display().to_string())
+                    .clicked()
+                {
+                    ui.close();
+                    self.switch_project(ui.ctx(), p);
+                }
+            }
+        }
+    }
+
+    /// The new-project form over the window.
+    fn project_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut form) = self.project_form.take() else {
+            return;
+        };
+        let mut choice = None;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::unique("new-project")).show(ctx, |ui| {
+            ui.set_width(480.0);
+            choice = form.ui(ui, self.config, Some(self.dir));
+            ui.add_space(8.0);
+            if ui.button("Anuluj").clicked() {
+                cancel = true;
+            }
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        match choice {
+            Some(c) => match project::chosen_dir(c) {
+                Ok(dir) => self.switch_project(ctx, dir),
+                Err(e) => {
+                    self.message = format!("Nie udało się utworzyć projektu: {e:#}");
+                }
+            },
+            None if !cancel => self.project_form = Some(form),
+            None => {}
+        }
+    }
+
+    /// Opens the editor of a track's name.
+    fn start_rename(&mut self, track: usize) {
+        self.rename = Some(Rename {
+            track,
+            text: self.session.names[track].clone().unwrap_or_default(),
+            focus: true,
+        });
+    }
+
+    /// The editor of a track's name.
+    fn rename_dialog(&mut self, ctx: &egui::Context) {
+        let Some(e) = self.rename.as_mut() else {
+            return;
+        };
+        let (mut save, mut cancel) = (false, false);
+        let hint = self.view.labels[e.track]
+            .clone()
+            .unwrap_or_else(|| "np. „gitara solo”".into());
+        let modal = egui::Modal::new(egui::Id::unique("track-name")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading(format!("Nazwa ścieżki {}", e.track + 1));
+            ui.label(RichText::new("Pusta nazwa przywraca domyślną (wejście albo muzyk).").weak());
+            ui.add_space(6.0);
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut e.text)
+                    .char_limit(crate::session::NAME_MAX)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(hint),
+            );
+            if std::mem::take(&mut e.focus) {
+                r.request_focus();
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                save = true;
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(RichText::new("Zapisz").strong())
+                    .on_hover_text("Enter")
+                    .clicked()
+                {
+                    save = true;
+                }
+                if ui.button("Anuluj").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if save {
+            if let Some(e) = self.rename.take() {
+                self.session.set_name(e.track, &e.text);
+                self.dirty.get_or_insert_with(Instant::now);
+            }
+        } else if cancel {
+            self.rename = None;
+        }
     }
 
     /// Copies a track with its blocks and settings to a free track.
@@ -352,6 +551,10 @@ impl Gui<'_> {
 
     /// The track menu: copying the track, or removing a copy.
     fn track_menu(&mut self, ui: &mut egui::Ui, track: usize) {
+        if ui.button("Zmień nazwę…").clicked() {
+            self.start_rename(track);
+            ui.close();
+        }
         let filled = !self.session.lanes[track].is_empty();
         if ui
             .add_enabled(filled, egui::Button::new("Duplikuj ścieżkę"))
@@ -423,8 +626,8 @@ impl Gui<'_> {
                 ..Default::default()
             };
             for (t, info) in list.tracks[..TRACKS].iter_mut().enumerate() {
-                info.name = netaudio::Name::new(&self.track_label(t).unwrap_or_default());
-                if self.view.labels[t].is_some() {
+                info.name = netaudio::Name::new(&self.track_title(t).unwrap_or_default());
+                if self.view.labels[t].is_some() || !self.session.lanes[t].is_empty() {
                     info.flags |= netaudio::TRACK_ACTIVE;
                 }
                 if own.contains(&t) {
@@ -948,14 +1151,19 @@ impl Gui<'_> {
                     ui.label(format!("podejść: {}", self.session.takes.len()));
                 }
                 ui.horizontal(|ui| {
+                    ui.menu_button(
+                        RichText::new(project::project_name(self.dir)).small(),
+                        |ui| self.project_menu(ui),
+                    )
+                    .response
+                    .on_hover_text(format!(
+                        "Projekt: {}\nKliknij: nowy, otwórz, ostatnie",
+                        self.dir.display()
+                    ));
                     ui.label(
-                        RichText::new(format!(
-                            "{}  ·  {} Hz",
-                            self.dir.display(),
-                            self.view.sample_rate
-                        ))
-                        .small()
-                        .weak(),
+                        RichText::new(format!("{} Hz", self.view.sample_rate))
+                            .small()
+                            .weak(),
                     );
                     let r = ui
                         .small_button("Wyczyść…")
@@ -1070,6 +1278,7 @@ impl Gui<'_> {
         let label = self.track_label(k);
         let title = self.track_title(k);
         let in_use = title.is_some() || !self.session.lanes[k].is_empty();
+        let hover = self.track_hover(k);
         let mut menu = false;
         let mut send_change: Option<Option<f32>> = None;
         let mut s = self.session.mix[k];
@@ -1088,24 +1297,33 @@ impl Gui<'_> {
                             )
                             .sense(Sense::click()),
                         )
-                        .on_hover_text("Prawy przycisk: duplikuj ścieżkę");
+                        .on_hover_text("Prawy przycisk: nazwa, kopia ścieżki");
                     number.context_menu(|ui| {
                         menu = true;
                         self.track_menu(ui, k);
                     });
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(title.as_deref().unwrap_or("brak źródła")).small(),
+                    let named = self.session.names[k].is_some();
+                    let name = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(title.as_deref().unwrap_or("brak źródła"))
+                                    .small()
+                                    .color(if named {
+                                        Color32::WHITE
+                                    } else {
+                                        ui.visuals().text_color()
+                                    }),
+                            )
+                            .truncate()
+                            .sense(Sense::click()),
                         )
-                        .truncate(),
-                    )
-                    .on_hover_text(match (&label, &title) {
-                        (Some(l), _) => l.clone(),
-                        (None, Some(t)) => format!(
-                            "Ścieżka {k1}: {t} - bez wejścia, więc się nie nagrywa",
-                            k1 = k + 1
-                        ),
-                        (None, None) => "Ścieżka bez źródła (session.json)".into(),
+                        .on_hover_text(hover);
+                    if name.double_clicked() {
+                        self.start_rename(k);
+                    }
+                    name.context_menu(|ui| {
+                        menu = true;
+                        self.track_menu(ui, k);
                     });
                     let armed = self.armed[k];
                     let arm = egui::Button::new("")
@@ -1287,7 +1505,7 @@ impl Gui<'_> {
                 format!(
                     "Korektor - ścieżka {}{}",
                     k + 1,
-                    self.track_label(k)
+                    self.track_title(k)
                         .map(|l| format!(" ({l})"))
                         .unwrap_or_default()
                 ),
@@ -1532,6 +1750,8 @@ impl eframe::App for Gui<'_> {
         }
 
         self.clear_dialog(&ctx);
+        self.rename_dialog(&ctx);
+        self.project_dialog(&ctx);
         egui::Panel::top("transport").show(ui, |ui| {
             ui.add_space(6.0);
             self.transport(ui);

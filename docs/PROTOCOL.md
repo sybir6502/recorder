@@ -90,7 +90,7 @@ bajtów przyciszeń kolejnych ścieżek w jego miksie odsłuchowym: wartość `k
 255 = wyłączona. Muzyk może tylko przyciszać.
 
 Tracks, recorder → węzeł: `count` (u8, ≤ 32), potem `count` × (`flags` u8, nazwa):
-bit 0 - ścieżka ma źródło, bit 1 - to ścieżka tego węzła (nie ma jej w jego miksie).
+bit 0 - ścieżka ma źródło (wejście albo nagrania na osi czasu), bit 1 - to ścieżka tego węzła (nie ma jej w jego miksie).
 
 Pakiet o złej długości, nazwie dłuższej niż pole albo niepoprawnym UTF-8 jest odrzucany.
 
