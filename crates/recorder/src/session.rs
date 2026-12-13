@@ -142,6 +142,10 @@ pub struct Session {
     /// Text notes on the tracks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<Label>,
+    /// Per track 1-16: the original track (1-16) it is a copy of, for editing a recording without
+    /// recording on it (a copy lies on a track without an input).
+    #[serde(default, skip_serializing_if = "no_copies")]
+    pub copy_of: Vec<Option<usize>>,
     /// Mixer settings of tracks 1-16 (missing: stereo network pairs panned apart).
     #[serde(default)]
     pub mix: Vec<Strip>,
@@ -152,6 +156,10 @@ pub struct Session {
     pub effects: Effects,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub monitors: Vec<MonitorMix>,
+}
+
+fn no_copies(copies: &[Option<usize>]) -> bool {
+    copies.iter().all(Option::is_none)
 }
 
 fn default_buffer_ms() -> f64 {
@@ -182,6 +190,7 @@ impl Default for Session {
             old_clips: Vec::new(),
             punch: PunchRange::default(),
             labels: Vec::new(),
+            copy_of: vec![None; TRACKS],
             mix: Vec::new(),
             master: Master::default(),
             effects: Effects::default(),
@@ -275,6 +284,13 @@ impl Session {
         self.old_clips.clear();
         self.labels.retain(|l| (1..=TRACKS).contains(&l.track));
         self.lanes.resize(TRACKS, Vec::new());
+        self.copy_of.resize(TRACKS, None);
+        let slots = self.track_slots();
+        for (track, of) in self.copy_of.iter_mut().enumerate() {
+            if slots[track].is_some() || of.is_some_and(|o| !(1..=TRACKS).contains(&o)) {
+                *of = None;
+            }
+        }
         for track in 0..TRACKS {
             let mut lane = std::mem::take(&mut self.lanes[track]);
             lane.retain(|r| {
@@ -282,6 +298,73 @@ impl Session {
             });
             self.lanes[track] = lane;
         }
+    }
+
+    /// A track (0-based) free for a copy: without an input, blocks, labels or a copy.
+    pub fn free_track(&self) -> Option<usize> {
+        let slots = self.track_slots();
+        (0..TRACKS).find(|&k| {
+            slots[k].is_none()
+                && self.lanes[k].is_empty()
+                && self.copy_of[k].is_none()
+                && !self.labels.iter().any(|l| l.track == k + 1)
+        })
+    }
+
+    /// Copies track `from` (0-based) to a free track: its blocks (playing the same
+    /// files), labels, mixer settings and monitor sends. Returns the copy's track.
+    pub fn duplicate_track(&mut self, from: usize) -> Option<usize> {
+        if from >= TRACKS {
+            return None;
+        }
+        let to = self.free_track()?;
+        self.lanes[to] = self.lanes[from]
+            .iter()
+            .map(|r| Region {
+                source: Some(r.file_track(from) + 1),
+                ..*r
+            })
+            .collect();
+        let labels: Vec<Label> = self
+            .labels
+            .iter()
+            .filter(|l| l.track == from + 1)
+            .map(|l| Label {
+                track: to + 1,
+                ..l.clone()
+            })
+            .collect();
+        self.labels.extend(labels);
+        self.mix[to] = self.mix[from];
+        for m in &mut self.monitors {
+            if let Some(&db) = m.sends.get(from) {
+                if m.sends.len() < TRACKS {
+                    m.sends.resize(TRACKS, None);
+                }
+                m.sends[to] = db;
+            }
+        }
+        // A copy of a copy names the original track.
+        self.copy_of[to] = Some(self.copy_of[from].unwrap_or(from + 1));
+        Some(to)
+    }
+
+    /// Frees copy `track` (0-based): its blocks, labels, settings and monitor sends go
+    /// (the recordings stay on disk). Returns whether it was a copy.
+    pub fn remove_copy(&mut self, track: usize) -> bool {
+        if self.copy_of.get(track).copied().flatten().is_none() {
+            return false;
+        }
+        self.copy_of[track] = None;
+        self.lanes[track].clear();
+        self.labels.retain(|l| l.track != track + 1);
+        self.mix[track] = Strip::default();
+        for m in &mut self.monitors {
+            if let Some(db) = m.sends.get_mut(track) {
+                *db = None;
+            }
+        }
+        true
     }
 
     /// The takes an older file had `track` play, bottom first (its take and, for a
@@ -1146,5 +1229,73 @@ mod tests {
             ]
         );
         assert!(!serde_json::to_string(&s).unwrap().contains("\"clips\""));
+    }
+
+    #[test]
+    fn a_track_is_copied_to_a_free_track_and_the_copy_removed() {
+        let mut s = Session {
+            takes: vec![Take {
+                number: 1,
+                seconds: 1.0,
+                tracks: vec![3],
+                start: 0,
+                punch: None,
+            }],
+            ..Session::default()
+        };
+        s.add_region(
+            2,
+            Region {
+                take: 1,
+                offset: 500,
+                ..Region::default()
+            },
+        );
+        s.labels.push(Label {
+            track: 3,
+            at: 700,
+            text: "refren".into(),
+        });
+        s.mix[2].pan = -0.5;
+        s.set_send_db(0, 2, Some(-6.0));
+        // Tracks 1-10 have inputs: the copy goes to track 11 and plays track 3's file.
+        assert_eq!(s.duplicate_track(2), Some(10));
+        assert_eq!(s.copy_of[10], Some(3));
+        assert_eq!(s.lanes[10][0].source, Some(3));
+        assert_eq!(s.lanes[10][0].offset, 500);
+        assert_eq!(s.mix[10].pan, -0.5);
+        assert_eq!(s.send_db(0, 10), -6.0);
+        assert!(s.labels.iter().any(|l| l.track == 11 && l.text == "refren"));
+        let c = s.engine_clips(Path::new("/s"), 1, 48_000);
+        assert_eq!(c[10], c[2]);
+        // A copy of the copy still plays track 3's recording.
+        assert_eq!(s.duplicate_track(10), Some(11));
+        assert_eq!(s.lanes[11][0].source, Some(3));
+        assert_eq!(s.copy_of[11], Some(3));
+        // The copy survives saving.
+        let json = serde_json::to_string(&s).unwrap();
+        let mut again: Session = serde_json::from_str(&json).unwrap();
+        again.complete_lanes();
+        assert_eq!(again.copy_of[10], Some(3));
+        // Removing it frees the track; the original stays.
+        assert!(s.remove_copy(10));
+        assert!(s.lanes[10].is_empty() && s.copy_of[10].is_none());
+        assert!(!s.labels.iter().any(|l| l.track == 11));
+        assert_eq!(s.mix[10], Strip::default());
+        assert_eq!(s.send_db(0, 10), 0.0);
+        assert_eq!(s.lanes[2].len(), 1);
+        assert!(!s.remove_copy(2));
+        // Without free tracks there is no copy.
+        for _ in 0..TRACKS {
+            s.duplicate_track(2);
+        }
+        assert_eq!(s.duplicate_track(2), None);
+        assert!(s.copy_of[10..].iter().all(Option::is_some));
+        // A session without copies does not mention them.
+        assert!(
+            !serde_json::to_string(&Session::default())
+                .unwrap()
+                .contains("copy_of")
+        );
     }
 }

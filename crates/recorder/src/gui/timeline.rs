@@ -120,7 +120,7 @@ pub(super) struct State {
     /// Where the background's menu was opened: track and frame.
     menu: Option<(usize, u64)>,
     /// The selected block (track, index) and the track to paste to.
-    sel: Option<(usize, usize)>,
+    pub(super) sel: Option<(usize, usize)>,
     row: Option<usize>,
     /// Copied blocks.
     clip: Vec<(usize, Region)>,
@@ -575,7 +575,7 @@ impl Gui<'_> {
             let r = row(k);
             let name = Rect::from_x_y_ranges(left..=left + NAME_W - 4.0, r.y_range());
             painter.rect_filled(name, 0.0, Color32::from_gray(28));
-            let label = self.track_label(k).unwrap_or_else(|| "–".into());
+            let label = self.track_title(k).unwrap_or_else(|| "–".into());
             painter.text(
                 name.left_center() + Vec2::new(6.0, 0.0),
                 egui::Align2::LEFT_CENTER,
@@ -589,10 +589,13 @@ impl Gui<'_> {
             );
             let resp = ui
                 .interact(name, ui.scope_id().with(("name", k)), Sense::click())
-                .on_hover_text("Kliknij: wyższy (albo z powrotem niższy) wiersz tej ścieżki");
+                .on_hover_text(
+                    "Kliknij: wyższy (albo z powrotem niższy) wiersz tej ścieżki; prawy przycisk: duplikuj ścieżkę",
+                );
             if resp.clicked() {
                 self.tl.tall[k] = !self.tl.tall[k];
             }
+            resp.context_menu(|ui| self.track_menu(ui, k));
         }
         // Playhead.
         let ph = x(now);

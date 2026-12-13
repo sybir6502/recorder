@@ -140,6 +140,12 @@ w tło przenosi tam odtwarzanie; zmiany słychać od razu, także w trakcie odtw
   fragment na innej ścieżce), Ctrl+D powiela blok zaraz za nim, Delete usuwa go z osi.
   W menu pustego miejsca jest też „Wklej tutaj”. Kopia nie zajmuje miejsca na dysku -
   gra ten sam plik.
+- **Kopia ścieżki**: „Duplikuj ścieżkę” pod prawym przyciskiem na nazwie ścieżki (na osi
+  czasu) albo na jej numerze (w konsoli) kopiuje ją na pierwszą wolną ścieżkę bez wejścia
+  (domyślnie 11-16): z blokami, etykietami i ustawieniami paska. Kopia („kopia 3”) gra te
+  same pliki i nie zajmuje miejsca na dysku; można ją edytować, przesuwać i ustawić
+  inaczej (np. panoramę), ale nie nagrywać. Przydaje się do układania harmonii i fraz
+  z jednego nagrania. „Usuń kopię” zwalnia ścieżkę.
 - **Etykiety**: „Dodaj etykietę tutaj” w menu pod prawym przyciskiem (na bloku albo
   w pustym miejscu) albo L (w miejscu głowicy, na klikniętej ścieżce) dodaje notatkę -
   pomarańczowy kwadracik u góry wiersza; po najechaniu pokazuje tekst. Kliknięcie otwiera
