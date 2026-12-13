@@ -294,6 +294,86 @@ impl Gui<'_> {
         self.view.labels[track].clone()
     }
 
+    /// What a track shows as its name: its input, or the track it is a copy of.
+    fn track_title(&self, track: usize) -> Option<String> {
+        self.track_label(track).or_else(|| {
+            let of = self.session.copy_of.get(track).copied().flatten()?;
+            Some(format!("kopia {of}"))
+        })
+    }
+
+    /// Copies a track with its blocks and settings to a free track.
+    fn duplicate_track(&mut self, track: usize) {
+        if self.take.is_some() {
+            self.message = "Ścieżki kopiuje się po zatrzymaniu nagrywania".into();
+            return;
+        }
+        match self.session.duplicate_track(track) {
+            Some(to) => {
+                self.message = format!(
+                    "Ścieżka {} skopiowana na ścieżkę {} - kopię można edytować, ale nie nagrywać",
+                    track + 1,
+                    to + 1
+                );
+                self.track_changed(to);
+            }
+            None => {
+                self.message =
+                    "Brak wolnej ścieżki (bez wejścia, bloków i etykiet) na kopię".into();
+            }
+        }
+    }
+
+    /// Removes a copy of a track; the recordings stay on disk.
+    fn remove_copy(&mut self, track: usize) {
+        if self.take.is_some() {
+            self.message = "Kopię usuwa się po zatrzymaniu nagrywania".into();
+            return;
+        }
+        if self.session.remove_copy(track) {
+            if self.tl.sel.is_some_and(|(k, _)| k == track) {
+                self.tl.sel = None;
+            }
+            self.track_changed(track);
+        }
+    }
+
+    /// Sends a track's changed settings, monitor sends and blocks to the engine.
+    fn track_changed(&mut self, track: usize) {
+        let strip = self.session.mix[track];
+        self.control.send(Command::Strip { track, strip });
+        for i in 0..self.nodes.len() {
+            self.send_monitor(i);
+        }
+        self.clips_dirty = true;
+        self.relocate = true;
+        self.dirty.get_or_insert_with(Instant::now);
+    }
+
+    /// The track menu: copying the track, or removing a copy.
+    fn track_menu(&mut self, ui: &mut egui::Ui, track: usize) {
+        let filled = !self.session.lanes[track].is_empty();
+        if ui
+            .add_enabled(filled, egui::Button::new("Duplikuj ścieżkę"))
+            .on_hover_text(
+                "Kopia z blokami i ustawieniami na wolnej ścieżce - do edycji (np. harmonii), bez nagrywania",
+            )
+            .clicked()
+        {
+            self.duplicate_track(track);
+            ui.close();
+        }
+        if self.session.copy_of[track].is_some()
+            && ui
+                .button("Usuń kopię")
+                .on_hover_text("Zwalnia ścieżkę; nagrania zostają na dysku")
+                .clicked()
+        {
+            self.remove_copy(track);
+            ui.close();
+        }
+    }
+
     /// Monitor mix of node `i`: the session's sends times the musician's own cuts.
     fn send_monitor(&mut self, i: usize) {
         if i >= engine::MONITORS {
@@ -988,6 +1068,9 @@ impl Gui<'_> {
 
     fn strip(&mut self, ui: &mut egui::Ui, k: usize) {
         let label = self.track_label(k);
+        let title = self.track_title(k);
+        let in_use = title.is_some() || !self.session.lanes[k].is_empty();
+        let mut menu = false;
         let mut send_change: Option<Option<f32>> = None;
         let mut s = self.session.mix[k];
         let selected = self.selected == Selected::Track(k);
@@ -997,19 +1080,33 @@ impl Gui<'_> {
             egui::Layout::top_down(egui::Align::Center),
             |ui| {
                 ui.set_width(STRIP_W);
-                ui.add_enabled_ui(label.is_some(), |ui| {
-                    ui.label(RichText::new(format!("{}", k + 1)).size(18.0).strong());
+                ui.add_enabled_ui(in_use, |ui| {
+                    let number = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(format!("{}", k + 1)).size(18.0).strong(),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_text("Prawy przycisk: duplikuj ścieżkę");
+                    number.context_menu(|ui| {
+                        menu = true;
+                        self.track_menu(ui, k);
+                    });
                     ui.add(
                         egui::Label::new(
-                            RichText::new(label.as_deref().unwrap_or("brak źródła")).small(),
+                            RichText::new(title.as_deref().unwrap_or("brak źródła")).small(),
                         )
                         .truncate(),
                     )
-                    .on_hover_text(
-                        label
-                            .as_deref()
-                            .unwrap_or("Ścieżka bez źródła (session.json)"),
-                    );
+                    .on_hover_text(match (&label, &title) {
+                        (Some(l), _) => l.clone(),
+                        (None, Some(t)) => format!(
+                            "Ścieżka {k1}: {t} - bez wejścia, więc się nie nagrywa",
+                            k1 = k + 1
+                        ),
+                        (None, None) => "Ścieżka bez źródła (session.json)".into(),
+                    });
                     let armed = self.armed[k];
                     let arm = egui::Button::new("")
                         .fill(if armed {
@@ -1018,8 +1115,11 @@ impl Gui<'_> {
                             ui.visuals().widgets.inactive.bg_fill
                         })
                         .min_size(Vec2::new(STRIP_W - 8.0, 24.0));
-                    let r = ui.add(arm).on_hover_text("Uzbrój do nagrywania");
-                    let color = if !ui.is_enabled() {
+                    let r = ui
+                        .add_enabled(label.is_some(), arm)
+                        .on_hover_text("Uzbrój do nagrywania")
+                        .on_disabled_hover_text("Ścieżka bez wejścia - nie nagrywa");
+                    let color = if !ui.is_enabled() || label.is_none() {
                         Color32::from_gray(70)
                     } else if armed {
                         Color32::WHITE
@@ -1118,6 +1218,10 @@ impl Gui<'_> {
                 });
             },
         );
+        if menu {
+            // The menu may have changed this track's settings.
+            s = self.session.mix[k];
+        }
         self.set_strip(k, s);
         if let (Some(m), Some(change)) = (self.monitor_view, send_change) {
             self.session.set_send_db(m, k, change);
