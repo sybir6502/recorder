@@ -1,4 +1,4 @@
-# Protokół audio (wersja 3)
+# Protokół audio (wersja 4)
 
 Prosty protokół na UDP do przesyłania nieskompresowanego dźwięku w sieci LAN, z
 dokładnymi znacznikami czasu. Implementacja: `crates/netaudio`.
@@ -25,8 +25,8 @@ Nagłówek wspólny (12 bajtów):
 | Bajty | Pole | Opis |
 |---|---|---|
 | 0-1 | `magic` | `"NA"` |
-| 2 | `version` | 3 (pakiety innej wersji są odrzucane) |
-| 3 | `kind` | 1 Audio, 2 Nack, 3 Ping, 4 Pong, 5 Hello, 6 Tracks |
+| 2 | `version` | 4 (pakiety innej wersji są odrzucane) |
+| 3 | `kind` | 1 Audio, 2 Nack, 3 Ping, 4 Pong, 5 Hello, 6 Tracks, 7 Announce, 8 Transport |
 | 4-7 | `stream` | identyfikator strumienia |
 | 8-11 | `seq` | numer pakietu w strumieniu (zawija się); Ping/Pong: numer pingu |
 
@@ -93,6 +93,28 @@ Tracks, recorder → węzeł: `count` (u8, ≤ 32), potem `count` × (`flags` u8
 bit 0 - ścieżka ma źródło (wejście albo nagrania na osi czasu), bit 1 - to ścieżka tego węzła (nie ma jej w jego miksie).
 
 Pakiet o złej długości, nazwie dłuższej niż pole albo niepoprawnym UTF-8 jest odrzucany.
+
+### Transport (`kind` = 8) - stan magnetofonu
+
+Recorder → węzeł (na ten sam adres co Tracks), przy każdej zmianie i co 0,5 s: `flags`
+(u8: bit 0 - odtwarza, bit 1 - nagrywa), `position` (u64, pozycja na osi czasu w ramkach),
+`rate` (u32, Hz). Razem 25 bajtów. Węzeł pokazuje z tego lampkę nagrywania i zegar
+(między wiadomościami może liczyć czas sam, gdy recorder odtwarza).
+
+## Odnajdywanie recordera
+
+### Announce (`kind` = 7)
+
+Recorder rozgłasza co sekundę na adres `255.255.255.255`, port UDP **9499**
+(`DISCOVERY_PORT`): `name` (nazwa projektu), `rate` (u32, Hz), `count` (u8, ≤ 16), potem
+`count` × (`port` u16, `channels` u8, `flags` u8, nazwa): wejścia sieciowe recordera.
+`flags` bit 0 - wejście zajęte (strumień przyszedł w ciągu ostatnich 3 s), a nazwa to
+wtedy nazwa muzyka z jego Hello. Adres recordera to adres nadawcy datagramu.
+
+Węzeł (np. `acompanion`) słucha na porcie 9499, wybiera wolne wejście (albo to, które
+zajmuje pod swoją nazwą - po ponownym uruchomieniu) i nadaje na `adres:port`. Strumień
+może mieć mniej kanałów niż wejście: brakujące ścieżki są ciche (np. sam mikrofon na
+wejściu stereo).
 
 ## Odbiornik
 

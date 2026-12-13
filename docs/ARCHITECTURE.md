@@ -23,7 +23,7 @@ miksuje i rozsyła każdemu muzykowi jego miks odsłuchowy. Linux (PipeWire prze
 ## Sieć
 
 ```
- węzeł: looper / lanbridge                       recorder (osobna maszyna, zegar)
+ węzeł: acompanion / lanbridge / looper         recorder (osobna maszyna, zegar)
 ┌──────────────────────────┐   audio UDP   ┌────────────────────────────────────┐
 │ wejścia → nadajnik ───────┼──────────────▶│ odbiornik → ścieżki 1-16 → dysk     │
 │                           │               │             ↓                       │
@@ -38,8 +38,12 @@ miksuje i rozsyła każdemu muzykowi jego miks odsłuchowy. Linux (PipeWire prze
   bez kompresji (16 kanałów × 48 kHz × 32 bity ≈ 25 Mbit/s). Pole formatu zostawia miejsce
   na Opus (praca przez internet - później).
 - **Sterowanie**: komunikaty UDP w tym samym gnieździe co dźwięk (od etapu 4: nazwa węzła,
-  przyciszenia odsłuchu, lista ścieżek; później transport i tempo), stan wysyłany w całości
-  co sekundę. Wykrywanie przez mDNS później (na razie adres recordera z CLI).
+  przyciszenia odsłuchu, lista ścieżek; od wersji 4 protokołu stan transportu; później
+  tempo), stan wysyłany w całości co sekundę (transport: przy zmianie i co 0,5 s).
+- **Odnajdywanie**: recorder co sekundę rozgłasza w sieci lokalnej (UDP 9499) nazwę
+  projektu i swoje wejścia sieciowe z informacją, które są zajęte i przez kogo. Węzeł
+  `acompanion` (osobne repozytorium, program dla muzyka) sam znajduje recorder i wolne
+  wejście; `lanbridge` dostaje adres z wiersza poleceń.
 - **Wątki**: gniazda obsługują osobne wątki; callback JACK widzi tylko kolejki `rtrb`.
   Wątki sieciowe mają priorytet czasu rzeczywistego tuż pod wątkiem audio (`netaudio::rt`):
   `SCHED_FIFO`, gdy pozwala `RLIMIT_RTPRIO` (np. grupa `pipewire`), w przeciwnym razie
@@ -283,6 +287,10 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
      (bez systemowego okna wyboru katalogu).
    - 7d. Eksport miksu do pliku.
    - 7e. NACK: bezstratne uzupełnianie nagrań z sieci.
-8. (Do decyzji po próbie w LAN) Prosty program dla muzyka w osobnym repozytorium, na
-   bazie `netaudio` i okna `lanbridge`: tylko poziom własnego instrumentu i głośność
-   tego, co wraca z recordera.
+8. Program dla muzyka `acompanion` (osobne repozytorium, `netaudio` z gita): bez wiersza
+   poleceń, sam znajduje recorder, poziom własnego mikrofonu, suwaki „miks” i „ja”,
+   1 albo 2 kanały, lampka nagrywania i zegar. Po stronie recordera (protokół w wersji 4):
+   ogłoszenia wejść (Announce) i stan transportu (Transport); strumień z mniejszą liczbą
+   kanałów niż wejście (sam mikrofon) zostawia pozostałe ścieżki ciche.
+   ✅ Recorder rozgłasza projekt i wejścia (sprawdzone odbiorem w sieci); kodowanie
+   i dekodowanie nowych wiadomości w testach.
