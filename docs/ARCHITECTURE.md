@@ -108,7 +108,8 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
   podejście jeszcze raz). Kolejne kawałki tego samego nagrania (podzielony blok) idą
   do silnika jako jeden odcinek, bez przejścia. `labels`: etykiety (ścieżka, położenie,
   tekst), niezależne od bloków. `copy_of`: ścieżki będące kopią innej (numer oryginału);
-  kopia leży na ścieżce bez wejścia, jej bloki wskazują pliki oryginału (`source`). `punch`: zakres wstawki. Starsze pliki sesji (`clips`)
+  kopia leży na ścieżce bez wejścia, jej bloki wskazują pliki oryginału (`source`).
+  `names`: własne nazwy ścieżek (przed nazwą wejścia albo muzyka). `punch`: zakres wstawki. Starsze pliki sesji (`clips`)
   zamieniają się w bloki przy otwarciu.
 - **Wstawka** (punch-in): nagrywanie rusza 2 s przed zakresem i kończy 0,5 s po nim;
   powstaje blok z zakresem `trim` na wierzchu, a plik ma zapas na przejścia.
@@ -258,13 +259,14 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
        wytnij, kopiuj, podziel na granicach, ustaw jako zakres wstawki.
      - Powiększanie do milisekund, wysokość wierszy.
      - Etykiety tekstowe w miejscu ścieżki.
+     - Własne nazwy ścieżek (także w liście ścieżek wysyłanej muzykom).
      - Kopia ścieżki na wolną ścieżkę bez wejścia (bloki, etykiety, ustawienia paska
        i wysyłki odsłuchów); kopia tylko do edycji, bez nagrywania.
      - „Wyczyść…”: sesja od nowa, nagrania do kosza (`gio trash`), numeracja od 1.
      ✅ Testy: bloki obok siebie i na wierzchu, przesunięcie (też poza początek pliku),
      kopiowanie i wklejanie na inną ścieżkę, podział bez przejścia, wycinanie
      i przycinanie zakresu na kilku ścieżkach, krawędzie w granicach nagrania, zamiana
-     starego formatu sesji, etykiety, kopia ścieżki i jej usunięcie; w oknie: wszystkie operacje i zrzuty widoku
+     starego formatu sesji, etykiety, kopia ścieżki i jej usunięcie, nazwy ścieżek; w oknie: wszystkie operacje i zrzuty widoku
      (wywołane skryptem).
    - 7d. Eksport miksu do pliku.
    - 7e. NACK: bezstratne uzupełnianie nagrań z sieci.

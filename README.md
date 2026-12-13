@@ -140,6 +140,11 @@ w tło przenosi tam odtwarzanie; zmiany słychać od razu, także w trakcie odtw
   fragment na innej ścieżce), Ctrl+D powiela blok zaraz za nim, Delete usuwa go z osi.
   W menu pustego miejsca jest też „Wklej tutaj”. Kopia nie zajmuje miejsca na dysku -
   gra ten sam plik.
+- **Nazwy ścieżek**: dwuklik na nazwie ścieżki (na osi czasu albo w konsoli) albo „Zmień
+  nazwę…” pod prawym przyciskiem nadaje jej własną nazwę, np. „Wokal Ani” (do 40 znaków;
+  Enter zapisuje). Pusta nazwa przywraca domyślną: wejście albo imię muzyka. Nazwy widać
+  też u muzyków w `lanbridge`; kopia nazwanej ścieżki to „<nazwa> (kopia)”. „Wyczyść…”
+  zostawia nazwy ścieżek z wejściem.
 - **Kopia ścieżki**: „Duplikuj ścieżkę” pod prawym przyciskiem na nazwie ścieżki (na osi
   czasu) albo na jej numerze (w konsoli) kopiuje ją na pierwszą wolną ścieżkę bez wejścia
   (domyślnie 11-16): z blokami, etykietami i ustawieniami paska. Kopia („kopia 3”) gra te

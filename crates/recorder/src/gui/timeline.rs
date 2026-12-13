@@ -576,9 +576,8 @@ impl Gui<'_> {
             let name = Rect::from_x_y_ranges(left..=left + NAME_W - 4.0, r.y_range());
             painter.rect_filled(name, 0.0, Color32::from_gray(28));
             let label = self.track_title(k).unwrap_or_else(|| "–".into());
-            painter.text(
-                name.left_center() + Vec2::new(6.0, 0.0),
-                egui::Align2::LEFT_CENTER,
+            // Long names end with "…" inside the name column.
+            let mut job = egui::text::LayoutJob::simple_singleline(
                 format!("{}  {label}", k + 1),
                 egui::FontId::proportional(12.0),
                 if self.armed[k] {
@@ -587,12 +586,20 @@ impl Gui<'_> {
                     Color32::LIGHT_GRAY
                 },
             );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(name.width() - 10.0);
+            let galley = ui.fonts_mut(|f| f.layout_job(job));
+            let pos = name.left_center() + Vec2::new(6.0, -galley.size().y / 2.0);
+            painter.galley(pos, galley, Color32::LIGHT_GRAY);
             let resp = ui
                 .interact(name, ui.scope_id().with(("name", k)), Sense::click())
-                .on_hover_text(
-                    "Kliknij: wyższy (albo z powrotem niższy) wiersz tej ścieżki; prawy przycisk: duplikuj ścieżkę",
-                );
-            if resp.clicked() {
+                .on_hover_text(format!(
+                    "{}\nKliknij: wyższy (albo z powrotem niższy) wiersz; prawy przycisk: nazwa, kopia ścieżki",
+                    self.track_hover(k)
+                ));
+            if resp.double_clicked() {
+                // The two clicks have toggled the height back.
+                self.start_rename(k);
+            } else if resp.clicked() {
                 self.tl.tall[k] = !self.tl.tall[k];
             }
             resp.context_menu(|ui| self.track_menu(ui, k));

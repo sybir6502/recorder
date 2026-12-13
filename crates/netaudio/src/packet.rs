@@ -31,7 +31,7 @@ pub const NAME_LEN: usize = 24;
 pub const MAX_TRACKS: usize = 32;
 /// [`Hello::cuts`] value: the track is off in the monitor mix.
 pub const CUT_OFF: u8 = 255;
-/// [`TrackInfo::flags`]: the track has a source.
+/// [`TrackInfo::flags`]: the track has a source (an input or recordings), so it can sound.
 pub const TRACK_ACTIVE: u8 = 1;
 /// [`TrackInfo::flags`]: the track is the receiving node's own.
 pub const TRACK_OWN: u8 = 2;

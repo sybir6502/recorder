@@ -146,6 +146,10 @@ pub struct Session {
     /// recording on it (a copy lies on a track without an input).
     #[serde(default, skip_serializing_if = "no_copies")]
     pub copy_of: Vec<Option<usize>>,
+    /// Per track 1-16: a name given by the engineer (`None`: named after its input, its
+    /// musician or the track it is a copy of).
+    #[serde(default, skip_serializing_if = "no_names")]
+    pub names: Vec<Option<String>>,
     /// Mixer settings of tracks 1-16 (missing: stereo network pairs panned apart).
     #[serde(default)]
     pub mix: Vec<Strip>,
@@ -160,6 +164,20 @@ pub struct Session {
 
 fn no_copies(copies: &[Option<usize>]) -> bool {
     copies.iter().all(Option::is_none)
+}
+
+fn no_names(names: &[Option<String>]) -> bool {
+    names.iter().all(Option::is_none)
+}
+
+/// Longest track name, characters.
+pub const NAME_MAX: usize = 40;
+
+/// A track name as stored: trimmed, at most `NAME_MAX` characters, `None` when empty.
+fn track_name(text: &str) -> Option<String> {
+    let name: String = text.trim().chars().take(NAME_MAX).collect();
+    let name = name.trim_end();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 fn default_buffer_ms() -> f64 {
@@ -191,6 +209,7 @@ impl Default for Session {
             punch: PunchRange::default(),
             labels: Vec::new(),
             copy_of: vec![None; TRACKS],
+            names: vec![None; TRACKS],
             mix: Vec::new(),
             master: Master::default(),
             effects: Effects::default(),
@@ -233,11 +252,16 @@ impl Session {
     /// A fresh session with the same inputs: no takes, default mix, effects and
     /// monitor mixes.
     pub fn cleared(&self) -> Session {
+        // Names of tracks with an input stay (they name the inputs); copies go.
+        let slots = self.track_slots();
         let mut s = Session {
             local: self.local.clone(),
             network: self.network.clone(),
             buffer_ms: self.buffer_ms,
             mix: Vec::new(),
+            names: (0..TRACKS)
+                .map(|k| slots[k].and(self.names.get(k).cloned().flatten()))
+                .collect(),
             ..Session::default()
         };
         s.complete_mix();
@@ -285,6 +309,10 @@ impl Session {
         self.labels.retain(|l| (1..=TRACKS).contains(&l.track));
         self.lanes.resize(TRACKS, Vec::new());
         self.copy_of.resize(TRACKS, None);
+        self.names.resize(TRACKS, None);
+        for name in &mut self.names {
+            *name = name.as_deref().and_then(track_name);
+        }
         let slots = self.track_slots();
         for (track, of) in self.copy_of.iter_mut().enumerate() {
             if slots[track].is_some() || of.is_some_and(|o| !(1..=TRACKS).contains(&o)) {
@@ -300,13 +328,22 @@ impl Session {
         }
     }
 
-    /// A track (0-based) free for a copy: without an input, blocks, labels or a copy.
+    /// Names track `track` (0-based); an empty name removes it.
+    pub fn set_name(&mut self, track: usize, text: &str) {
+        if let Some(name) = self.names.get_mut(track) {
+            *name = track_name(text);
+        }
+    }
+
+    /// A track (0-based) free for a copy: without an input, blocks, labels, a copy or a
+    /// name.
     pub fn free_track(&self) -> Option<usize> {
         let slots = self.track_slots();
         (0..TRACKS).find(|&k| {
             slots[k].is_none()
                 && self.lanes[k].is_empty()
                 && self.copy_of[k].is_none()
+                && self.names[k].is_none()
                 && !self.labels.iter().any(|l| l.track == k + 1)
         })
     }
@@ -356,6 +393,7 @@ impl Session {
             return false;
         }
         self.copy_of[track] = None;
+        self.names[track] = None;
         self.lanes[track].clear();
         self.labels.retain(|l| l.track != track + 1);
         self.mix[track] = Strip::default();
@@ -1296,6 +1334,44 @@ mod tests {
             !serde_json::to_string(&Session::default())
                 .unwrap()
                 .contains("copy_of")
+        );
+    }
+
+    #[test]
+    fn tracks_are_named() {
+        let mut s = Session::default();
+        s.set_name(0, "  Wokal Ani  ");
+        s.set_name(1, &"x".repeat(100));
+        s.set_name(12, "pusta");
+        assert_eq!(s.names[0].as_deref(), Some("Wokal Ani"));
+        assert_eq!(
+            s.names[1].as_ref().map(|n| n.chars().count()),
+            Some(NAME_MAX)
+        );
+        // An empty name brings back the default one.
+        s.set_name(1, "   ");
+        assert_eq!(s.names[1], None);
+        // A named track without an input is not free for a copy.
+        assert_eq!(s.free_track(), Some(10));
+        s.set_name(10, "chórki");
+        assert_eq!(s.free_track(), Some(11));
+        // Names survive saving; hand-edited ones are tidied.
+        let json = serde_json::to_string(&s).unwrap();
+        let mut again: Session = serde_json::from_str(&json).unwrap();
+        again.complete_lanes();
+        assert_eq!(again.names, s.names);
+        let mut odd: Session = serde_json::from_str(r#"{"names":[" ", " Bas "]}"#).unwrap();
+        odd.complete_lanes();
+        assert_eq!(odd.names[..2], [None, Some("Bas".into())]);
+        assert_eq!(odd.names.len(), TRACKS);
+        // Clearing keeps the names of inputs only.
+        let c = s.cleared();
+        assert_eq!(c.names[0].as_deref(), Some("Wokal Ani"));
+        assert_eq!(c.names[10], None);
+        assert!(
+            !serde_json::to_string(&Session::default())
+                .unwrap()
+                .contains("names")
         );
     }
 }
