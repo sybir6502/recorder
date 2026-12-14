@@ -624,6 +624,41 @@ fn modulations_stay_bounded_and_dry_at_zero_mix() {
 }
 
 #[test]
+fn stereo_chorus_widens_mono_and_is_dry_at_zero_mix() {
+    let x = sine(440.0, 0.5, FS as usize);
+    let mut c = StereoChorus::new(FS);
+    c.set(&ChorusSettings {
+        mix: 1.0,
+        depth: 1.0,
+        rate_hz: 1.0,
+    });
+    let (mut l, mut r) = (x.clone(), x.clone());
+    assert_no_alloc(|| c.process(&mut l, &mut r));
+    assert!(
+        l.iter()
+            .chain(&r)
+            .all(|v| v.is_finite() && v.abs() <= 0.5001)
+    );
+    // The sides differ (opposite sweeps), but each keeps the level of the source.
+    let diff = l
+        .iter()
+        .zip(&r)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert!(diff > 0.05, "{diff}");
+    let tail = (FS / 2) as usize;
+    assert!((peak(&l[tail..]) - 0.5).abs() < 0.02);
+    assert!((peak(&r[tail..]) - 0.5).abs() < 0.02);
+    c.set(&ChorusSettings {
+        mix: 0.0,
+        ..ChorusSettings::default()
+    });
+    let (mut l, mut r) = (x.clone(), x.clone());
+    c.process(&mut l, &mut r);
+    assert_eq!((l, r), (x.clone(), x));
+}
+
+#[test]
 fn pedalboard_off_is_transparent_and_switches_without_clicks() {
     let mut board = Pedalboard::new(FS, 256);
     let x = sine(220.0, 0.2, FS as usize);

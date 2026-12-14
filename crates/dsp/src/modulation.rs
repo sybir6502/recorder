@@ -2,7 +2,9 @@
 //!
 //! The chorus sweeps around 15 ms, so the copy sounds like a second, slightly detuned
 //! player. The flanger sweeps between about 0.5 and 5 ms with feedback, a comb filter
-//! whose notches move up and down ("jet plane").
+//! whose notches move up and down ("jet plane"). [`StereoChorus`] reads two copies swept in
+//! opposite directions, one per side, as the classic synthesizer choruses do: a mono
+//! source becomes wide stereo.
 
 use std::f32::consts::TAU;
 
@@ -179,6 +181,52 @@ impl Chorus {
             let wet = self.sweep.read(ms);
             self.sweep.write(*x);
             *x += (wet - *x) * s.mix;
+        }
+    }
+}
+
+/// A chorus that makes stereo from mono: the left side hears one copy, the right side
+/// another swept in the opposite direction.
+pub struct StereoChorus {
+    settings: ChorusSettings,
+    sweep: Sweep,
+}
+
+impl StereoChorus {
+    /// A stereo chorus with default settings; allocates its buffer.
+    pub fn new(sample_rate: u32) -> StereoChorus {
+        StereoChorus {
+            settings: ChorusSettings::default(),
+            sweep: Sweep::new(sample_rate, 30.0),
+        }
+    }
+
+    /// Current settings (clamped).
+    pub fn settings(&self) -> ChorusSettings {
+        self.settings
+    }
+
+    /// Applies new settings.
+    pub fn set(&mut self, settings: &ChorusSettings) {
+        self.settings = settings.clamped();
+    }
+
+    /// Clears the delay line.
+    pub fn reset(&mut self) {
+        self.sweep.reset();
+    }
+
+    /// Processes a stereo pair in place (the shorter length is used). The copies are
+    /// taken from the sum of both sides, each side keeps its own dry signal.
+    pub fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
+        let s = self.settings;
+        for (xl, xr) in l.iter_mut().zip(r.iter_mut()) {
+            let sweep = s.depth * 8.0 * (self.sweep.lfo(s.rate_hz) - 0.5);
+            let wet_l = self.sweep.read(15.0 + sweep);
+            let wet_r = self.sweep.read(15.0 - sweep);
+            self.sweep.write(0.5 * (*xl + *xr));
+            *xl += (wet_l - *xl) * s.mix;
+            *xr += (wet_r - *xr) * s.mix;
         }
     }
 }

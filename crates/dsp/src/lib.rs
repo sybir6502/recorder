@@ -32,7 +32,7 @@ pub use drive::{Drive, DriveKind, DriveSettings};
 pub use eq::{Cut, Eq, EqSettings, ParamBand, Shape};
 pub use gate::{Gate, GateSettings};
 pub use limiter::Limiter;
-pub use modulation::{Chorus, ChorusSettings, Flanger, FlangerSettings};
+pub use modulation::{Chorus, ChorusSettings, Flanger, FlangerSettings, StereoChorus};
 pub use pedalboard::{PEDALS, Pedal, Pedalboard, PedalboardSettings};
 pub use ramp::{Ramp, pan_gains};
 pub use reverb::{Reverb, ReverbSettings, ReverbUnit};
