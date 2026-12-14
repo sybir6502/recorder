@@ -10,21 +10,21 @@ use crate::*;
 #[global_allocator]
 static ALLOC: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
-const FS: u32 = 48_000;
-const SR: f32 = FS as f32;
+pub(crate) const FS: u32 = 48_000;
+pub(crate) const SR: f32 = FS as f32;
 
-fn db(x: f32) -> f32 {
+pub(crate) fn db(x: f32) -> f32 {
     gain_to_db(x)
 }
 
-fn sine(freq: f32, amp: f32, n: usize) -> Vec<f32> {
+pub(crate) fn sine(freq: f32, amp: f32, n: usize) -> Vec<f32> {
     (0..n)
         .map(|i| amp * (2.0 * PI * freq * i as f32 / SR).sin())
         .collect()
 }
 
 /// Amplitude of the `freq` component of `x` (by correlation, exact for whole periods).
-fn amplitude(x: &[f32], freq: f32) -> f32 {
+pub(crate) fn amplitude(x: &[f32], freq: f32) -> f32 {
     let (mut s, mut c) = (0.0f64, 0.0f64);
     for (i, &v) in x.iter().enumerate() {
         let ph = 2.0 * std::f64::consts::PI * freq as f64 * i as f64 / FS as f64;
@@ -34,7 +34,7 @@ fn amplitude(x: &[f32], freq: f32) -> f32 {
     (2.0 * (s * s + c * c).sqrt() / x.len() as f64) as f32
 }
 
-fn peak(x: &[f32]) -> f32 {
+pub(crate) fn peak(x: &[f32]) -> f32 {
     x.iter().fold(0.0f32, |a, &b| a.max(b.abs()))
 }
 

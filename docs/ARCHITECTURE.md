@@ -23,7 +23,7 @@ miksuje i rozsyła każdemu muzykowi jego miks odsłuchowy. Linux (PipeWire prze
 ## Sieć
 
 ```
- węzeł: acompanion / gcompanion / lanbridge     recorder (osobna maszyna, zegar)
+ węzeł: a/g/kcompanion / lanbridge              recorder (osobna maszyna, zegar)
 ┌──────────────────────────┐   audio UDP   ┌────────────────────────────────────┐
 │ wejścia → nadajnik ───────┼──────────────▶│ odbiornik → ścieżki 1-16 → dysk     │
 │                           │               │             ↓                       │
@@ -139,7 +139,7 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
 |---|---|---|
 | `crates/netaudio` | protokół: pakiety, nadajnik, odbiornik z buforem i dopasowaniem zegara, historia odtwarzania; bez JACK | etap 4 |
 | `crates/lanbridge` | mostek JACK ↔ sieć: dowolny program jako węzeł | etap 4 |
-| `crates/dsp` | korektor, limiter, rampy, bramka, kompresor, echo, pogłos (`fundsp`), efekty gitarowe (przestery z nadpróbkowaniem, wah, chorus, flanger, łańcuch `Pedalboard`); bez JACK | etap 5, 9 |
+| `crates/dsp` | korektor, limiter, rampy, bramka, kompresor, echo, pogłos (`fundsp`), efekty gitarowe (przestery z nadpróbkowaniem, wah, chorus, flanger, łańcuch `Pedalboard`), klocki syntezatora (`synth`); bez JACK | etap 5, 9, 10 |
 | `crates/engine` | ścieżki, nagrywanie, odtwarzanie (czytnik), wstawki, mikser, efekty, odsłuchy, transport; bez JACK, testy offline | etap 7 |
 | `crates/recorder` | aplikacja: JACK, odbiorniki sieciowe, sesje, okno (egui): projekty, transport, wstawka, konsola, korektor, efekty, oś czasu z edycją, etykietami, kopiami i nazwami ścieżek | etap 7 |
 
@@ -304,3 +304,28 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
    overdrive, distortion, chorus, flanger, delay; kolejność i włączenie każdego efektu
    wybiera gitarzysta, przełączanie bez trzasków. Przestery liczone przy 4× częstotliwości
    próbkowania (filtry Butterwortha 8. rzędu), żeby harmoniczne nie zawijały się w pasmo.
+10. Syntezator analogowy `kcompanion` (osobne repozytorium): węzeł jak acompanion,
+    sterowany z klawiatury MIDI, polifoniczny. Głos: 3 VCO, suboscylator, szum, mikser,
+    VCF, VCA, dwa ADSR, LFO; za sumą głosów korektor i efekty z `dsp`.
+    - 10a. Klocki w `dsp::synth` (wspólne, bez JACK), liczone próbka po próbce, żeby
+      każda modulacja mogła się zmieniać co próbkę:
+      `Oscillator` (sinus, trójkąt, piła, prostokąt ze zmienną szerokością; hard sync,
+      FM przez częstotliwość podawaną co próbkę; ograniczenie pasma metodą PolyBLEP/PolyBLAMP,
+      wyjście opóźnione o próbkę, więc także skoki synchronizacji są wygładzane z obu stron),
+      `SubOscillator` (prostokąt 1 lub 2 oktawy niżej, przełączany cyklami VCO),
+      `Noise` (biały, różowy), `Drift` (powolne błądzenie stroju jak w analogu),
+      `Ladder` (drabinka 24/12 dB/okt. w postaci ZDF z nasyceniem `tanh` na wejściu,
+      samowzbudzenie przy pełnym rezonansie, połowa utraty basu wyrównana), `Svf`
+      (12 dB/okt.: dolno-, pasmowo-, górnoprzepustowy, zaporowy; Q do 20), `Envelope`
+      (ADSR o krzywych ładowania kondensatora, atak od bieżącego poziomu, szybkie
+      wygaszenie dla kradzieży głosu), `Lfo` (sinus, trójkąt, piły, prostokąt, S&H,
+      gładki losowy; opóźnione wejście), `note_to_hz`.
+      ✅ Testy: wysokość i poziomy przebiegów, aliasy piły −39 dB względem podstawowej
+      przy 2,3 kHz (naiwna piła −23 dB), trójkąt −66 dB; synchronizacja i suboscylator,
+      widmo szumu białego i różowego, nachylenia i rezonans filtrów, samowzbudzenie
+      drabinki na częstotliwości odcięcia, czasy obwiedni, kształty i okres LFO, odporność
+      na NaN i skrajne wartości, wszystko w `assert_no_alloc`. Koszt pełnego głosu
+      (3 VCO, sub, szum, drabinka, 2 ADSR, LFO, dryf) ok. 0,6 % rdzenia (profil dev).
+    - 10b. Głos monofoniczny z MIDI i JACK; 10c. polifonia (stała pula głosów,
+      kradzież najstarszego/najcichszego, mono/legato/unison, portamento); 10d. okno
+      i presety; 10e. węzeł sieciowy; 10f. efekty, MIDI learn, LFO zsynchronizowane z tempem.

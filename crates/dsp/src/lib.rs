@@ -1,5 +1,5 @@
-//! Allocation-free audio DSP shared by the recorder, the looper and gcompanion (guitar
-//! pedals: [`pedalboard`]).
+//! Allocation-free audio DSP shared by the recorder, the looper, gcompanion (guitar
+//! pedals: [`pedalboard`]) and kcompanion (synthesizer building blocks: [`synth`]).
 //!
 //! Everything that processes samples (`process` methods, `Ramp::tick` and so on) is safe
 //! for a real-time audio thread: no allocation, locks, I/O or panics. Constructors may
@@ -22,6 +22,7 @@ pub mod oversample;
 pub mod pedalboard;
 pub mod ramp;
 pub mod reverb;
+pub mod synth;
 pub mod wah;
 
 pub use biquad::{Biquad, Coefs};
