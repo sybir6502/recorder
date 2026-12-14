@@ -20,8 +20,10 @@ pub use net::{
     set_low_latency,
 };
 pub use packet::{
-    AudioChunk, CUT_OFF, Control, Hello, MAX_TRACKS, Name, SampleFormat, TRACK_ACTIVE, TRACK_OWN,
-    TrackInfo, Tracks, UNKNOWN, cut_code, encode_hello, encode_tracks,
+    Announce, AudioChunk, CUT_OFF, Control, DISCOVERY_PORT, Hello, INPUT_BUSY, InputInfo,
+    MAX_INPUTS, MAX_TRACKS, Name, SampleFormat, TRACK_ACTIVE, TRACK_OWN, TRANSPORT_PLAYING,
+    TRANSPORT_RECORDING, TrackInfo, Tracks, Transport, UNKNOWN, cut_code, encode_announce,
+    encode_hello, encode_tracks, encode_transport,
 };
 pub use receiver::{Playout, Receiver, ReceiverConfig};
 pub use rt::{Realtime, promote_current_thread};

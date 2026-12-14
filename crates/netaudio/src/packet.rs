@@ -1,7 +1,7 @@
 //! Wire format (see `docs/PROTOCOL.md`). Encoding and decoding never allocate.
 
 pub const MAGIC: [u8; 2] = *b"NA";
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 /// Largest datagram we send: Ethernet MTU 1500 minus IPv4 (20) and UDP (8) headers.
 pub const MAX_DATAGRAM: usize = 1472;
 pub const HEADER_LEN: usize = 12;
@@ -24,6 +24,19 @@ const KIND_PING: u8 = 3;
 const KIND_PONG: u8 = 4;
 const KIND_HELLO: u8 = 5;
 const KIND_TRACKS: u8 = 6;
+const KIND_ANNOUNCE: u8 = 7;
+const KIND_TRANSPORT: u8 = 8;
+
+/// UDP port a recorder broadcasts its [`Announce`] to, about once a second.
+pub const DISCOVERY_PORT: u16 = 9499;
+/// Most network inputs an [`Announce`] lists.
+pub const MAX_INPUTS: usize = 16;
+/// [`InputInfo::flags`]: a stream is coming in on this input.
+pub const INPUT_BUSY: u8 = 1;
+/// [`Transport::flags`]: the recorder plays.
+pub const TRANSPORT_PLAYING: u8 = 1;
+/// [`Transport::flags`]: the recorder records.
+pub const TRANSPORT_RECORDING: u8 = 2;
 
 /// Longest name in control messages, bytes of UTF-8.
 pub const NAME_LEN: usize = 24;
@@ -142,6 +155,78 @@ impl Tracks {
     }
 }
 
+/// One network input of a recorder, in an [`Announce`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct InputInfo {
+    /// UDP port a node streams to.
+    pub port: u16,
+    /// Channels (tracks) the input takes.
+    pub channels: u8,
+    /// [`INPUT_BUSY`].
+    pub flags: u8,
+    /// Who streams to it (empty when free or not yet known).
+    pub name: Name,
+}
+
+/// Recorder → broadcast on [`DISCOVERY_PORT`], about once a second: the session and its
+/// network inputs, so nodes find the recorder and a free input by themselves. The
+/// recorder's address is the datagram's source address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Announce {
+    /// The session's (project's) name.
+    pub name: Name,
+    pub rate: u32,
+    pub count: u8,
+    pub inputs: [InputInfo; MAX_INPUTS],
+}
+
+impl Default for Announce {
+    fn default() -> Self {
+        Announce {
+            name: Name::EMPTY,
+            rate: 0,
+            count: 0,
+            inputs: [InputInfo::default(); MAX_INPUTS],
+        }
+    }
+}
+
+impl Announce {
+    pub fn valid(&self) -> &[InputInfo] {
+        &self.inputs[..(self.count as usize).min(MAX_INPUTS)]
+    }
+}
+
+/// Recorder → node, on every change and a few times a second: what the transport does,
+/// for the musician's recording light and clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Transport {
+    /// [`TRANSPORT_PLAYING`], [`TRANSPORT_RECORDING`].
+    pub flags: u8,
+    /// Position on the timeline, frames.
+    pub position: u64,
+    pub rate: u32,
+}
+
+impl Transport {
+    pub fn playing(&self) -> bool {
+        self.flags & TRANSPORT_PLAYING != 0
+    }
+
+    pub fn recording(&self) -> bool {
+        self.flags & TRANSPORT_RECORDING != 0
+    }
+
+    /// The position in seconds (0 with an unknown rate).
+    pub fn seconds(&self) -> f64 {
+        if self.rate == 0 {
+            0.0
+        } else {
+            self.position as f64 / self.rate as f64
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleFormat {
     F32,
@@ -237,6 +322,8 @@ pub enum Control {
     Pong { stream: u32, seq: u32, sent: u64 },
     Hello(Hello),
     Tracks(Tracks),
+    Announce(Announce),
+    Transport(Transport),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -380,6 +467,32 @@ pub fn encode_tracks(stream: u32, seq: u32, t: &Tracks, buf: &mut [u8]) -> usize
     at
 }
 
+/// Encodes an [`Announce`]. `buf` needs [`MAX_DATAGRAM`] bytes.
+pub fn encode_announce(stream: u32, seq: u32, a: &Announce, buf: &mut [u8]) -> usize {
+    put_header(buf, KIND_ANNOUNCE, stream, seq);
+    let mut at = put_name(buf, HEADER_LEN, &a.name);
+    buf[at..at + 4].copy_from_slice(&a.rate.to_le_bytes());
+    let inputs = a.valid();
+    buf[at + 4] = inputs.len() as u8;
+    at += 5;
+    for i in inputs {
+        buf[at..at + 2].copy_from_slice(&i.port.to_le_bytes());
+        buf[at + 2] = i.channels;
+        buf[at + 3] = i.flags;
+        at = put_name(buf, at + 4, &i.name);
+    }
+    at
+}
+
+/// Encodes a [`Transport`] message.
+pub fn encode_transport(stream: u32, seq: u32, t: &Transport, buf: &mut [u8]) -> usize {
+    put_header(buf, KIND_TRANSPORT, stream, seq);
+    buf[12] = t.flags;
+    buf[13..21].copy_from_slice(&t.position.to_le_bytes());
+    buf[21..25].copy_from_slice(&t.rate.to_le_bytes());
+    25
+}
+
 /// Decodes a datagram. Audio goes into `chunk` (samples converted to f32); anything
 /// malformed is rejected without touching more than the chunk.
 pub fn decode(b: &[u8], chunk: &mut AudioChunk) -> Result<Decoded, DecodeError> {
@@ -494,6 +607,43 @@ pub fn decode(b: &[u8], chunk: &mut AudioChunk) -> Result<Decoded, DecodeError> 
                 tr.name = get_name(b, at + 1)?;
             }
             Ok(Decoded::Control(Control::Tracks(t)))
+        }
+        KIND_ANNOUNCE => {
+            let head = HEADER_LEN + 1 + NAME_LEN + 5;
+            if b.len() < head {
+                return Err(DecodeError::TooShort);
+            }
+            let name = get_name(b, HEADER_LEN)?;
+            let at = HEADER_LEN + 1 + NAME_LEN;
+            let count = b[at + 4] as usize;
+            let entry = 4 + 1 + NAME_LEN;
+            if count > MAX_INPUTS || b.len() != head + count * entry {
+                return Err(DecodeError::BadLength);
+            }
+            let mut a = Announce {
+                name,
+                rate: u32_at(b, at),
+                count: count as u8,
+                ..Announce::default()
+            };
+            for (k, i) in a.inputs[..count].iter_mut().enumerate() {
+                let at = head + k * entry;
+                i.port = u16::from_le_bytes([b[at], b[at + 1]]);
+                i.channels = b[at + 2];
+                i.flags = b[at + 3];
+                i.name = get_name(b, at + 4)?;
+            }
+            Ok(Decoded::Control(Control::Announce(a)))
+        }
+        KIND_TRANSPORT => {
+            if b.len() != 25 {
+                return Err(DecodeError::BadLength);
+            }
+            Ok(Decoded::Control(Control::Transport(Transport {
+                flags: b[12],
+                position: u64_at(b, 13),
+                rate: u32_at(b, 21),
+            })))
         }
         KIND_NACK => Ok(Decoded::Ignored),
         k => Err(DecodeError::BadKind(k)),
@@ -663,6 +813,66 @@ mod tests {
         buf[HEADER_LEN] = 2;
         buf[HEADER_LEN + 1] = 0xFF; // not UTF-8
         assert!(decode(&buf[..n], &mut chunk).is_err());
+    }
+
+    #[test]
+    fn announcements_and_transport_round_trip() {
+        let mut buf = [0u8; MAX_DATAGRAM];
+        let mut chunk = AudioChunk::EMPTY;
+        let mut a = Announce {
+            name: Name::new("Próba środa"),
+            rate: 48_000,
+            count: 2,
+            ..Announce::default()
+        };
+        a.inputs[0] = InputInfo {
+            port: 9501,
+            channels: 2,
+            flags: INPUT_BUSY,
+            name: Name::new("Ania"),
+        };
+        a.inputs[1] = InputInfo {
+            port: 9502,
+            channels: 2,
+            flags: 0,
+            name: Name::EMPTY,
+        };
+        let n = encode_announce(5, 1, &a, &mut buf);
+        assert_eq!(
+            decode(&buf[..n], &mut chunk),
+            Ok(Decoded::Control(Control::Announce(a)))
+        );
+        assert!(decode(&buf[..n - 1], &mut chunk).is_err());
+        // A full list fits a datagram.
+        a.count = MAX_INPUTS as u8;
+        let n = encode_announce(5, 2, &a, &mut buf);
+        assert!(n <= MAX_DATAGRAM);
+        assert_eq!(
+            decode(&buf[..n], &mut chunk),
+            Ok(Decoded::Control(Control::Announce(a)))
+        );
+        buf[HEADER_LEN + 1 + NAME_LEN + 4] = MAX_INPUTS as u8 + 1;
+        assert!(decode(&buf[..n], &mut chunk).is_err());
+
+        let t = Transport {
+            flags: TRANSPORT_PLAYING | TRANSPORT_RECORDING,
+            position: 96_000,
+            rate: 48_000,
+        };
+        let n = encode_transport(5, 3, &t, &mut buf);
+        assert_eq!(
+            decode(&buf[..n], &mut chunk),
+            Ok(Decoded::Control(Control::Transport(t)))
+        );
+        assert!(t.playing() && t.recording());
+        assert_eq!(t.seconds(), 2.0);
+        assert!(decode(&buf[..n + 1], &mut chunk).is_err());
+        // Older versions are refused.
+        buf[2] = 3;
+        assert_eq!(
+            decode(&buf[..n], &mut chunk),
+            Err(DecodeError::BadVersion(3))
+        );
     }
 
     #[test]

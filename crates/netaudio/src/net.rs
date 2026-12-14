@@ -368,7 +368,8 @@ impl RecvWorker {
         self
     }
 
-    /// Passes control messages ([`Control::Hello`], [`Control::Tracks`]) to the other end
+    /// Passes control messages ([`Control::Hello`], [`Control::Tracks`],
+    /// [`Control::Transport`], [`Control::Announce`]) to the other end
     /// of `queue` (dropped while it is full). Make it a few messages deep.
     pub fn with_messages(mut self, queue: rtrb::Producer<Control>) -> Self {
         self.messages = Some(queue);
@@ -446,7 +447,12 @@ impl RecvWorker {
                         self.stats.rtt_us.store(rtt.max(1), Relaxed);
                     }
                 }
-                Ok(Decoded::Control(m @ (Control::Hello(_) | Control::Tracks(_)))) => {
+                Ok(Decoded::Control(
+                    m @ (Control::Hello(_)
+                    | Control::Tracks(_)
+                    | Control::Announce(_)
+                    | Control::Transport(_)),
+                )) => {
                     if let Some(q) = self.messages.as_mut() {
                         let _ = q.push(m);
                     }

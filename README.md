@@ -12,6 +12,12 @@ wybierane w oknie. Dalej: eksport miksu do pliku (7d).
 Założenia i plan: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
 protokół: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
+Program dla muzyka bez wiersza poleceń (sam znajduje recorder w sieci):
+[acompanion](https://github.com/sybir6502/acompanion).
+
+Uwaga: wszystkie programy muszą mówić tą samą wersją protokołu (teraz 4) - po aktualizacji
+przebuduj `lanbridge` także na komputerach muzyków.
+
 ## Wymagania
 
 Rust (stable), nagłówki JACK (`libjack-jackd2-dev`) i `pipewire-jack`. Okno wyboru
