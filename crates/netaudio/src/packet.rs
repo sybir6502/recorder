@@ -26,6 +26,16 @@ const KIND_HELLO: u8 = 5;
 const KIND_TRACKS: u8 = 6;
 const KIND_ANNOUNCE: u8 = 7;
 const KIND_TRANSPORT: u8 = 8;
+const KIND_TEMPO: u8 = 9;
+/// Length of a [`Tempo`] message.
+const TEMPO_LEN: usize = 29;
+
+/// Slowest tempo a [`Tempo`] message may carry, thousandths of a BPM.
+pub const MIN_TEMPO_MILLI: u32 = 20_000;
+/// Fastest tempo, thousandths of a BPM.
+pub const MAX_TEMPO_MILLI: u32 = 300_000;
+/// Most beats in a bar.
+pub const MAX_BEATS_PER_BAR: u8 = 16;
 
 /// UDP port a recorder broadcasts its [`Announce`] to, about once a second.
 pub const DISCOVERY_PORT: u16 = 9499;
@@ -316,7 +326,52 @@ impl AudioChunk {
 
 // Plain data on purpose: it travels through lock-free queues without allocating.
 #[allow(clippy::large_enum_variant)]
+/// Recorder → node, with the transport state: the session's tempo and metre, for
+/// instruments that follow it (an LFO or an echo in time, later the looper).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tempo {
+    /// Beats per minute × 1000 ([`MIN_TEMPO_MILLI`]..=[`MAX_TEMPO_MILLI`]).
+    pub bpm_milli: u32,
+    /// Beats in a bar, 1..=[`MAX_BEATS_PER_BAR`] (the beat is a quarter note).
+    pub beats_per_bar: u8,
+    /// Timeline position where bar 1 starts, frames (the grid runs from there).
+    pub origin: u64,
+    /// Sample rate of `origin`, Hz.
+    pub rate: u32,
+}
+
+impl Tempo {
+    /// A tempo in BPM, rounded to thousandths and clamped to the allowed range.
+    pub fn new(bpm: f64, beats_per_bar: u8, origin: u64, rate: u32) -> Tempo {
+        let milli = if bpm.is_finite() {
+            (bpm * 1000.0).round() as i64
+        } else {
+            120_000
+        };
+        Tempo {
+            bpm_milli: milli.clamp(MIN_TEMPO_MILLI as i64, MAX_TEMPO_MILLI as i64) as u32,
+            beats_per_bar: beats_per_bar.clamp(1, MAX_BEATS_PER_BAR),
+            origin,
+            rate,
+        }
+    }
+
+    /// Beats per minute.
+    pub fn bpm(&self) -> f64 {
+        self.bpm_milli as f64 / 1000.0
+    }
+}
+
+impl Default for Tempo {
+    /// 120 BPM in 4/4 from the start of the timeline.
+    fn default() -> Self {
+        Tempo::new(120.0, 4, 0, 48_000)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Messages travel through lock-free queues by value: a box would allocate.
+#[allow(clippy::large_enum_variant)]
 pub enum Control {
     Ping { stream: u32, seq: u32, sent: u64 },
     Pong { stream: u32, seq: u32, sent: u64 },
@@ -324,6 +379,7 @@ pub enum Control {
     Tracks(Tracks),
     Announce(Announce),
     Transport(Transport),
+    Tempo(Tempo),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -493,6 +549,16 @@ pub fn encode_transport(stream: u32, seq: u32, t: &Transport, buf: &mut [u8]) ->
     25
 }
 
+/// Encodes a [`Tempo`] message.
+pub fn encode_tempo(stream: u32, seq: u32, t: &Tempo, buf: &mut [u8]) -> usize {
+    put_header(buf, KIND_TEMPO, stream, seq);
+    buf[12..16].copy_from_slice(&t.bpm_milli.to_le_bytes());
+    buf[16] = t.beats_per_bar;
+    buf[17..25].copy_from_slice(&t.origin.to_le_bytes());
+    buf[25..29].copy_from_slice(&t.rate.to_le_bytes());
+    TEMPO_LEN
+}
+
 /// Decodes a datagram. Audio goes into `chunk` (samples converted to f32); anything
 /// malformed is rejected without touching more than the chunk.
 pub fn decode(b: &[u8], chunk: &mut AudioChunk) -> Result<Decoded, DecodeError> {
@@ -644,6 +710,23 @@ pub fn decode(b: &[u8], chunk: &mut AudioChunk) -> Result<Decoded, DecodeError> 
                 position: u64_at(b, 13),
                 rate: u32_at(b, 21),
             })))
+        }
+        KIND_TEMPO => {
+            if b.len() != TEMPO_LEN {
+                return Err(DecodeError::BadLength);
+            }
+            let t = Tempo {
+                bpm_milli: u32_at(b, 12),
+                beats_per_bar: b[16],
+                origin: u64_at(b, 17),
+                rate: u32_at(b, 25),
+            };
+            if !(MIN_TEMPO_MILLI..=MAX_TEMPO_MILLI).contains(&t.bpm_milli)
+                || !(1..=MAX_BEATS_PER_BAR).contains(&t.beats_per_bar)
+            {
+                return Err(DecodeError::BadHeader);
+            }
+            Ok(Decoded::Control(Control::Tempo(t)))
         }
         KIND_NACK => Ok(Decoded::Ignored),
         k => Err(DecodeError::BadKind(k)),
@@ -867,6 +950,25 @@ mod tests {
         assert!(t.playing() && t.recording());
         assert_eq!(t.seconds(), 2.0);
         assert!(decode(&buf[..n + 1], &mut chunk).is_err());
+
+        let t = Tempo::new(133.3333, 3, 4800, 48_000);
+        assert_eq!((t.bpm_milli, t.beats_per_bar), (133_333, 3));
+        let n = encode_tempo(5, 4, &t, &mut buf);
+        assert_eq!(
+            decode(&buf[..n], &mut chunk),
+            Ok(Decoded::Control(Control::Tempo(t)))
+        );
+        assert!(decode(&buf[..n - 1], &mut chunk).is_err());
+        // Out-of-range values are refused, out-of-range settings clamped.
+        let mut bad = buf;
+        bad[12..16].copy_from_slice(&5_000_000u32.to_le_bytes());
+        assert!(decode(&bad[..n], &mut chunk).is_err());
+        let mut bad = buf;
+        bad[16] = 0;
+        assert!(decode(&bad[..n], &mut chunk).is_err());
+        assert_eq!(Tempo::new(f64::NAN, 99, 0, 1).bpm(), 120.0);
+        assert_eq!(Tempo::new(1e9, 0, 0, 1).beats_per_bar, 1);
+        assert_eq!(Tempo::new(1e9, 0, 0, 1).bpm_milli, MAX_TEMPO_MILLI);
         // Older versions are refused.
         buf[2] = 3;
         assert_eq!(

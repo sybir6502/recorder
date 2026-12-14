@@ -22,7 +22,7 @@ use engine::{
 
 use crate::NetLink;
 use crate::project::{self, Config};
-use crate::session::{Punch, PunchRange, Region, Session, Take};
+use crate::session::{Punch, PunchRange, Region, Session, TEMPO_RANGE, Take};
 
 mod timeline;
 
@@ -262,6 +262,9 @@ pub fn run(
             inputs,
         )
     });
+    if let Some(a) = &announcer {
+        a.set_tempo(session.tempo.bpm, session.tempo.beats_per_bar);
+    }
     let result = eframe::run_native(
         "recorder",
         options,
@@ -621,6 +624,42 @@ impl Gui<'_> {
             gains,
             returns: self.session.monitor_return_gains(i),
         });
+    }
+
+    /// The session's tempo and metre, which the nodes follow.
+    fn tempo_box(&mut self, ui: &mut egui::Ui) {
+        let before = self.session.tempo;
+        let t = &mut self.session.tempo;
+        ui.vertical(|ui| {
+            ui.add(
+                egui::DragValue::new(&mut t.bpm)
+                    .range(TEMPO_RANGE.0..=TEMPO_RANGE.1)
+                    .speed(0.2)
+                    .max_decimals(2)
+                    .suffix(" BPM"),
+            )
+            .on_hover_text(
+                "Tempo sesji: dostają je muzycy (np. LFO kcompanion idzie w tym tempie). \
+                 Przeciągnij albo kliknij dwa razy i wpisz.",
+            );
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("metrum").small().weak());
+                ui.add(
+                    egui::DragValue::new(&mut t.beats_per_bar)
+                        .range(1..=netaudio::packet::MAX_BEATS_PER_BAR)
+                        .speed(0.05)
+                        .suffix("/4"),
+                )
+                .on_hover_text("Ćwierćnut w takcie");
+            });
+        });
+        if self.session.tempo != before {
+            self.session.tempo = self.session.tempo.clamped();
+            self.dirty.get_or_insert_with(Instant::now);
+            if let Some(a) = self.announcer {
+                a.set_tempo(self.session.tempo.bpm, self.session.tempo.beats_per_bar);
+            }
+        }
     }
 
     /// Control messages from the nodes, and our track list to them.
@@ -1204,6 +1243,8 @@ impl Gui<'_> {
                     }
                 });
             });
+            ui.add_space(12.0);
+            self.tempo_box(ui);
             ui.add_space(16.0);
             ui.vertical(|ui| {
                 let dropped = status.dropped.load(Relaxed);

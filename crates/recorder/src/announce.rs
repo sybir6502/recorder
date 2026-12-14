@@ -1,15 +1,15 @@
 //! A thread that tells the network about the session, whatever the window does (a
 //! minimized or hidden window is not redrawn on Wayland, so its loop cannot do this):
 //! the announcement of the network inputs, broadcast once a second, and the transport
-//! state for the musicians streaming in.
+//! state and the tempo for the musicians streaming in.
 
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use netaudio::{Announce, Name, Peer, Stats, Transport};
+use netaudio::{Announce, Name, Peer, Stats, Tempo, Transport};
 
 /// How often the announcement goes out.
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(1);
@@ -31,6 +31,7 @@ pub struct Input {
 /// The window's end: musicians' names to announce, and stopping the thread.
 pub struct Announcer {
     names: Arc<Mutex<Vec<Name>>>,
+    tempo: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -46,6 +47,7 @@ impl Announcer {
         let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
         socket.set_broadcast(true).ok()?;
         let names = Arc::new(Mutex::new(vec![Name::EMPTY; inputs.len()]));
+        let tempo = Arc::new(AtomicU64::new(pack(&Tempo::default())));
         let stop = Arc::new(AtomicBool::new(false));
         let mut state = State {
             name: Name::new(name),
@@ -53,6 +55,8 @@ impl Announcer {
             status,
             inputs: inputs.into_iter().map(|i| (i, 0, None)).collect(),
             names: names.clone(),
+            tempo: tempo.clone(),
+            tempo_sent: None,
             socket,
             stream: netaudio::random_stream_id(),
             seq: 0,
@@ -71,6 +75,7 @@ impl Announcer {
             .ok()?;
         Some(Announcer {
             names,
+            tempo,
             stop,
             thread: Some(thread),
         })
@@ -84,6 +89,23 @@ impl Announcer {
             *n = name;
         }
     }
+}
+
+impl Announcer {
+    /// The session's tempo and metre; goes to the musicians at once.
+    pub fn set_tempo(&self, bpm: f64, beats_per_bar: u8) {
+        let t = Tempo::new(bpm, beats_per_bar, 0, 0);
+        self.tempo.store(pack(&t), Relaxed);
+    }
+}
+
+/// Tempo and metre in one atomic word (the grid starts at the timeline's start).
+fn pack(t: &Tempo) -> u64 {
+    ((t.bpm_milli as u64) << 8) | t.beats_per_bar as u64
+}
+
+fn unpack(word: u64, rate: u32) -> Tempo {
+    Tempo::new((word >> 8) as f64 / 1000.0, (word & 0xFF) as u8, 0, rate)
 }
 
 impl Drop for Announcer {
@@ -102,6 +124,9 @@ struct State {
     /// Inputs with their packet count and when it last grew.
     inputs: Vec<(Input, u64, Option<Instant>)>,
     names: Arc<Mutex<Vec<Name>>>,
+    tempo: Arc<AtomicU64>,
+    /// The tempo word sent last.
+    tempo_sent: Option<u64>,
     socket: UdpSocket,
     stream: u32,
     seq: u32,
@@ -119,17 +144,22 @@ impl State {
                 *last = Some(now);
             }
         }
-        if let Some(t) = self.transport_due(now) {
+        let transport = self.transport_due(now);
+        let tempo = self.tempo.load(Relaxed);
+        // The tempo goes with the transport state, and at once when it changes.
+        let tempo_due = transport.is_some() || self.tempo_sent != Some(tempo);
+        let mut buf = [0u8; 64];
+        if let Some(t) = transport {
             self.seq = self.seq.wrapping_add(1);
-            let mut buf = [0u8; 64];
             let n = netaudio::encode_transport(self.stream, self.seq, &t, &mut buf);
-            for (input, _, last) in &self.inputs {
-                if busy(*last, now)
-                    && let Some(peer) = input.peer.get()
-                {
-                    let _ = input.socket.send_to(&buf[..n], peer);
-                }
-            }
+            self.to_musicians(&buf[..n], now);
+        }
+        if tempo_due {
+            self.tempo_sent = Some(tempo);
+            self.seq = self.seq.wrapping_add(1);
+            let t = unpack(tempo, self.rate);
+            let n = netaudio::encode_tempo(self.stream, self.seq, &t, &mut buf);
+            self.to_musicians(&buf[..n], now);
         }
         if self
             .announced
@@ -142,6 +172,17 @@ impl State {
             let n = netaudio::encode_announce(self.stream, self.seq, &a, &mut buf);
             let to = SocketAddr::from(([255, 255, 255, 255], netaudio::DISCOVERY_PORT));
             let _ = self.socket.send_to(&buf[..n], to);
+        }
+    }
+
+    /// Sends a message to every musician streaming in.
+    fn to_musicians(&self, message: &[u8], now: Instant) {
+        for (input, _, last) in &self.inputs {
+            if busy(*last, now)
+                && let Some(peer) = input.peer.get()
+            {
+                let _ = input.socket.send_to(message, peer);
+            }
         }
     }
 
@@ -223,6 +264,8 @@ mod tests {
             status: status.clone(),
             inputs: vec![(input, 0, None)],
             names: Arc::new(Mutex::new(vec![Name::new("Ania")])),
+            tempo: Arc::new(AtomicU64::new(pack(&Tempo::new(96.5, 3, 0, 0)))),
+            tempo_sent: None,
             socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
             stream: 1,
             seq: 0,
@@ -251,6 +294,22 @@ mod tests {
                 assert_eq!(t.seconds(), 1.0);
             }
             other => panic!("expected the transport, got {other:?}"),
+        }
+        // Then the tempo.
+        let (n, _) = listener.recv_from(&mut buf).unwrap();
+        match decode(&buf[..n], &mut chunk) {
+            Ok(Decoded::Control(Control::Tempo(t))) => {
+                assert_eq!((t.bpm(), t.beats_per_bar, t.rate), (96.5, 3, 48_000));
+            }
+            other => panic!("expected the tempo, got {other:?}"),
+        }
+        // A new tempo goes out at once, without waiting for the transport.
+        s.tempo.store(pack(&Tempo::new(140.0, 4, 0, 0)), Relaxed);
+        s.tick(t0 + Duration::from_millis(150));
+        let (n, _) = listener.recv_from(&mut buf).unwrap();
+        match decode(&buf[..n], &mut chunk) {
+            Ok(Decoded::Control(Control::Tempo(t))) => assert_eq!(t.bpm(), 140.0),
+            other => panic!("expected the new tempo, got {other:?}"),
         }
         // Silence for a while frees it again.
         let later = t0 + BUSY_FOR * 2;

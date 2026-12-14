@@ -26,7 +26,7 @@ Nagłówek wspólny (12 bajtów):
 |---|---|---|
 | 0-1 | `magic` | `"NA"` |
 | 2 | `version` | 4 (pakiety innej wersji są odrzucane) |
-| 3 | `kind` | 1 Audio, 2 Nack, 3 Ping, 4 Pong, 5 Hello, 6 Tracks, 7 Announce, 8 Transport |
+| 3 | `kind` | 1 Audio, 2 Nack, 3 Ping, 4 Pong, 5 Hello, 6 Tracks, 7 Announce, 8 Transport, 9 Tempo |
 | 4-7 | `stream` | identyfikator strumienia |
 | 8-11 | `seq` | numer pakietu w strumieniu (zawija się); Ping/Pong: numer pingu |
 
@@ -100,6 +100,18 @@ Recorder → węzeł (na ten sam adres co Tracks), przy każdej zmianie i co 0,5
 (u8: bit 0 - odtwarza, bit 1 - nagrywa; nagrywanie ma też bit 0), `position` (u64, pozycja na osi czasu w ramkach),
 `rate` (u32, Hz). Razem 25 bajtów. Węzeł pokazuje z tego lampkę nagrywania i zegar
 (między wiadomościami może liczyć czas sam, gdy recorder odtwarza).
+
+### Tempo (`kind` = 9) - tempo i metrum sesji
+
+Recorder → węzeł, razem z Transport (co 0,5 s) i od razu po zmianie: `bpm_milli` (u32,
+tempo × 1000, 20 000-300 000), `beats_per_bar` (u8, ćwierćnut w takcie, 1-16), `origin`
+(u64, pozycja na osi czasu w ramkach, w której zaczyna się pierwszy takt; na razie 0),
+`rate` (u32, Hz). Razem 29 bajtów. Wartości spoza zakresów - pakiet odrzucony.
+
+Dodane w wersji 4 bez zmiany numeru: węzły zbudowane wcześniej odrzucają nieznany
+`kind` (w statystykach liczy się jako uszkodzony pakiet) i działają dalej, więc
+recorder i węzły nie muszą być aktualizowane jednocześnie. Numer wersji rośnie tylko
+przy zmianach, których starsza strona nie może bezpiecznie pominąć.
 
 ## Odnajdywanie recordera
 

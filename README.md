@@ -127,6 +127,10 @@ tak się dogrywa kolejne ścieżki. Jak w magnetofonie: przy odtwarzaniu ścież
 swoje nagrania (także uzbrojone), a wejście na żywo słychać w stopie i na nagrywanych
 ścieżkach podczas nagrywania.
 
+Obok zegara: tempo sesji (BPM) i metrum (ćwierćnuty w takcie). Zapisują się w sesji
+i trafiają do muzyków; instrumenty, które to umieją (np. LFO kcompanion), grają w tym
+tempie.
+
 ### Wstawka (punch-in)
 
 „Od tu” (I) i „Do tu” (O) ustawiają zakres w bieżącym miejscu, przycisk z czasami go

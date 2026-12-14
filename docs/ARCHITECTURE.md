@@ -38,8 +38,8 @@ miksuje i rozsyła każdemu muzykowi jego miks odsłuchowy. Linux (PipeWire prze
   bez kompresji (16 kanałów × 48 kHz × 32 bity ≈ 25 Mbit/s). Pole formatu zostawia miejsce
   na Opus (praca przez internet - później).
 - **Sterowanie**: komunikaty UDP w tym samym gnieździe co dźwięk (od etapu 4: nazwa węzła,
-  przyciszenia odsłuchu, lista ścieżek; od wersji 4 protokołu stan transportu; później
-  tempo), stan wysyłany w całości co sekundę (transport: przy zmianie i co 0,5 s).
+  przyciszenia odsłuchu, lista ścieżek; od wersji 4 protokołu stan transportu i tempo
+  sesji), stan wysyłany w całości co sekundę (transport: przy zmianie i co 0,5 s).
 - **Odnajdywanie**: recorder co sekundę rozgłasza w sieci lokalnej (UDP 9499) nazwę
   projektu i swoje wejścia sieciowe z informacją, które są zajęte i przez kogo. Węzeł
   `acompanion` (osobne repozytorium, program dla muzyka) sam znajduje recorder i wolne
@@ -395,10 +395,23 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
       `lfo_sync` (4 takty … 1/32, triole, 1/8 z kropką) zamiast tempa w Hz. Tempo:
       ustawione w oknie albo z zegara MIDI (średni odstęp 24 ostatnich taktów zegara,
       więc nowe tempo jest właściwe po jednej ćwierćnucie; po 0,5 s bez zegara wraca
-      ustawione). Zmiana tempa nie przestawia fazy LFO. Tempo z recordera - gdy protokół
-      je przeniesie (etap 6).
+      ustawione). Zmiana tempa nie przestawia fazy LFO.
       ✅ Testy: każda gałka przebiega swój zakres w granicach patcha, mapa (jedna gałka -
       jeden CC, wczytywanie z nieznanymi wpisami), LFO za tempem bez alokacji, zegar MIDI
       140 BPM z zakłóceniami i powrót do tempa okna. W oknie na Xvfb ze źródłem MIDI
       w JACK: uczenie CC74 → odcięcie, przypisanie po restarcie, synchro 1/8 przy 120
       i przy zegarze 133 BPM.
+    - 10h. Tempo sesji w protokole. Recorder: tempo i metrum w sesji (`session.json`,
+      starsze sesje dostają 120 BPM 4/4), pole „BPM” i „metrum” obok zegara; wątek
+      ogłoszeń wysyła muzykom pakiet Tempo (`kind` 9) razem z Transport i od razu po
+      zmianie. Nowy rodzaj pakietu zamiast zmiany Transport: starsze węzły go pomijają,
+      więc wersja protokołu zostaje 4 (`docs/PROTOCOL.md`). Pakiet ma też początek siatki
+      taktów na osi czasu (na razie 0) - dla loopera. kcompanion: tempo sesji ma
+      pierwszeństwo przed zegarem MIDI i tempem z okna, dopóki przychodzi (3 s); pole
+      tempa przeniesione do paska sieci obok lampki transportu.
+      ✅ Testy: kodowanie i walidacja pakietu, wysyłka tempa z transportem i od razu po
+      zmianie, stare sesje; w kcompanion kolejność źródeł tempa. Na Xvfb z prawdziwym
+      recorderem: zmiana 120 → 90 BPM w recorderze widoczna w kcompanion („Tempo sesji”),
+      po rozłączeniu wraca tempo z okna.
+      Do zrobienia w innych węzłach: `link.rs` (wspólny z acompanion i gcompanion)
+      dostał pole `tempo`; looper może z niego brać tempo i siatkę taktów.

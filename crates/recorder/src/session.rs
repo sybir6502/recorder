@@ -88,6 +88,42 @@ pub struct Label {
     pub text: String,
 }
 
+/// The session's tempo and metre, sent to the nodes (instruments follow it).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TempoSetting {
+    /// Beats (quarter notes) per minute.
+    pub bpm: f64,
+    /// Beats in a bar.
+    pub beats_per_bar: u8,
+}
+
+/// Slowest and fastest tempo, BPM (as the protocol carries it).
+pub const TEMPO_RANGE: (f64, f64) = (
+    netaudio::packet::MIN_TEMPO_MILLI as f64 / 1000.0,
+    netaudio::packet::MAX_TEMPO_MILLI as f64 / 1000.0,
+);
+
+impl Default for TempoSetting {
+    fn default() -> Self {
+        TempoSetting {
+            bpm: 120.0,
+            beats_per_bar: 4,
+        }
+    }
+}
+
+impl TempoSetting {
+    /// The setting within the allowed ranges (a non-number becomes 120 BPM).
+    pub fn clamped(&self) -> TempoSetting {
+        let t = netaudio::Tempo::new(self.bpm, self.beats_per_bar, 0, 0);
+        TempoSetting {
+            bpm: t.bpm(),
+            beats_per_bar: t.beats_per_bar,
+        }
+    }
+}
+
 /// The punch-in range set on the timeline (frames) and whether recording uses it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PunchRange {
@@ -160,6 +196,9 @@ pub struct Session {
     pub effects: Effects,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub monitors: Vec<MonitorMix>,
+    /// Tempo and metre for the nodes.
+    #[serde(default)]
+    pub tempo: TempoSetting,
 }
 
 fn no_copies(copies: &[Option<usize>]) -> bool {
@@ -214,6 +253,7 @@ impl Default for Session {
             master: Master::default(),
             effects: Effects::default(),
             monitors: Vec::new(),
+            tempo: TempoSetting::default(),
         };
         s.complete_mix();
         s
@@ -240,6 +280,7 @@ impl Session {
             s.validate().with_context(|| format!("błąd w {path:?}"))?;
             s.complete_mix();
             s.complete_lanes();
+            s.tempo = s.tempo.clamped();
             Ok((s, false))
         } else {
             std::fs::create_dir_all(dir).with_context(|| format!("{dir:?}"))?;
@@ -258,6 +299,7 @@ impl Session {
             local: self.local.clone(),
             network: self.network.clone(),
             buffer_ms: self.buffer_ms,
+            tempo: self.tempo,
             mix: Vec::new(),
             names: (0..TRACKS)
                 .map(|k| slots[k].and(self.names.get(k).cloned().flatten()))
@@ -1361,6 +1403,8 @@ mod tests {
         again.complete_lanes();
         assert_eq!(again.names, s.names);
         let mut odd: Session = serde_json::from_str(r#"{"names":[" ", " Bas "]}"#).unwrap();
+        // Sessions from before the tempo get 120 BPM in 4/4.
+        assert_eq!(odd.tempo, TempoSetting::default());
         odd.complete_lanes();
         assert_eq!(odd.names[..2], [None, Some("Bas".into())]);
         assert_eq!(odd.names.len(), TRACKS);

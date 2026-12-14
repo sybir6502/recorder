@@ -451,7 +451,8 @@ impl RecvWorker {
                     m @ (Control::Hello(_)
                     | Control::Tracks(_)
                     | Control::Announce(_)
-                    | Control::Transport(_)),
+                    | Control::Transport(_)
+                    | Control::Tempo(_)),
                 )) => {
                     if let Some(q) = self.messages.as_mut() {
                         let _ = q.push(m);
