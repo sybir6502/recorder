@@ -363,4 +363,14 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
       i stare pliki, usuwanie), konfiguracja, wszystkie presety fabryczne grają.
       Okno sprawdzone na Xvfb z serwerem JACK dummy: gra myszą i klawiaturą, wybór,
       zapis i przywracanie presetu, zamknięcie przez menedżer okien.
-    - 10e. węzeł sieciowy; 10f. efekty, MIDI learn, LFO zsynchronizowane z tempem.
+    - 10e. Węzeł sieciowy, jak gcompanion (wspólne `link.rs` i `discovery.rs`):
+      wykrywanie recorderów, dołączenie jednym przyciskiem, wysyłka stereo na dwie
+      ścieżki, odsłuch miksu z suwakami „Miks” i „Ja”, lampka transportu z zegarem,
+      automatyczne ponowne dołączenie do ostatniej sesji. Callback JACK: silnik pisze
+      do bufora „na sucho”, który idzie do sieci i (z miksem) na wyjście. Opóźnienie
+      zgłaszane recorderowi (`heard`) to tylko opóźnienie odtwarzania - syntezator
+      nie ma toru wejściowego.
+      ✅ Test end-to-end na Xvfb z JACK dummy i prawdziwym recorderem: wykrycie,
+      dołączenie, sygnał na ścieżkach 3-4 konsoli, stan NAGRYWANIE w kcompanion,
+      nagrane `take-001/track-03.wav` i `track-04.wav` z dźwiękiem.
+    - 10f. efekty, limiter na wyjściu, MIDI learn, LFO zsynchronizowane z tempem.
