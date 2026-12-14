@@ -350,5 +350,17 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
       sustain w poly, unison z dudnieniem i legato, 16 głosów naraz; w `assert_no_alloc`.
       Uwaga: SVF przy pełnym rezonansie (Q = 20) i wielu źródłach daje bardzo głośny
       sygnał - limiter na wyjściu w 10f.
-    - 10d. okno
-      i presety; 10e. węzeł sieciowy; 10f. efekty, MIDI learn, LFO zsynchronizowane z tempem.
+    - 10d. Okno (egui) i presety. Okno wysyła do wątku audio całe patche i komunikaty
+      MIDI z klawiatury ekranowej kolejką `rtrb` (`engine::Remote`), wątek audio odsyła
+      stan co okres (głosy, szczyt, licznik MIDI); `Engine::process` to całe ciało
+      callbacku JACK. Klawiatura ekranowa: mysz (wysokość na klawiszu = siła) i klawisze
+      komputera. Presety fabryczne w kodzie (9 brzmień), własne jako JSON
+      w `~/.config/kcompanion/presets/` (zapis przez plik tymczasowy, `serde(default)`,
+      więc starsze pliki się wczytują). Ostatni stan w `config.json`, zapisywany 2 s po
+      zmianie i przy zamknięciu. `--headless`: bez okna.
+      ✅ Testy: silnik (polecenia i zdarzenia MIDI co do próbki, śmieci i zła kolejność
+      zdarzeń, w `assert_no_alloc`), magazyn presetów (nazwy, zapis, lista, uszkodzone
+      i stare pliki, usuwanie), konfiguracja, wszystkie presety fabryczne grają.
+      Okno sprawdzone na Xvfb z serwerem JACK dummy: gra myszą i klawiaturą, wybór,
+      zapis i przywracanie presetu, zamknięcie przez menedżer okien.
+    - 10e. węzeł sieciowy; 10f. efekty, MIDI learn, LFO zsynchronizowane z tempem.
