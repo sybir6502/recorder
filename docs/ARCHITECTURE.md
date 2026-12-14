@@ -338,6 +338,17 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
       skrajne ustawienia wszystkich filtrów bez wybuchów, zakresy patcha i JSON, MIDI
       z błędnymi bajtami; wszystko w `assert_no_alloc`. Uruchomione z serwerem JACK
       (dummy): porty i połączenia działają.
-    - 10c. polifonia (stała pula głosów,
-      kradzież najstarszego/najcichszego, mono/legato/unison, portamento); 10d. okno
+    - 10c. Polifonia: stała pula 16 głosów (tworzona przy starcie), tryby `PlayMode`:
+      poly (liczba głosów z patcha), mono i unison (2-8 głosów na klawiszu, rozstrojenie
+      rozłożone równo, poziom 1/√n). Przydział głosu w trybie poly: głos grający już ten
+      klawisz, najdłużej cichy, najcichszy wybrzmiewający, najstarszy trzymany pedałem,
+      najstarszy trzymany klawiszem; zabrany głos zaczyna atak od bieżącego poziomu
+      (bez trzasku). Oscylatory głosów startują w różnych fazach (jak swobodnie biegnące
+      analogowe), więc unison nie zaczyna się „flangerem”. Zmiana trybu wycisza wszystko,
+      zmniejszenie liczby głosów wygasza nadmiarowe.
+      ✅ Testy: akordy, ponowne wciśnięcie tego samego klawisza, kolejność kradzieży,
+      sustain w poly, unison z dudnieniem i legato, 16 głosów naraz; w `assert_no_alloc`.
+      Uwaga: SVF przy pełnym rezonansie (Q = 20) i wielu źródłach daje bardzo głośny
+      sygnał - limiter na wyjściu w 10f.
+    - 10d. okno
       i presety; 10e. węzeł sieciowy; 10f. efekty, MIDI learn, LFO zsynchronizowane z tempem.
