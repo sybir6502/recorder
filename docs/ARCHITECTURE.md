@@ -326,6 +326,18 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
       drabinki na częstotliwości odcięcia, czasy obwiedni, kształty i okres LFO, odporność
       na NaN i skrajne wartości, wszystko w `assert_no_alloc`. Koszt pełnego głosu
       (3 VCO, sub, szum, drabinka, 2 ADSR, LFO, dryf) ok. 0,6 % rdzenia (profil dev).
-    - 10b. Głos monofoniczny z MIDI i JACK; 10c. polifonia (stała pula głosów,
+    - 10b. Głos monofoniczny z MIDI i JACK (repozytorium kcompanion): biblioteka bez JACK
+      (dekodowanie MIDI, `Patch` z zakresami i zapisem JSON, `Voice`: 3 VCO z sync
+      VCO2→VCO1 i FM VCO1 przez VCO3, sub, szum, mikser, drabinka albo SVF z odcięciem
+      sterowanym obwiednią, klawiaturą, LFO i siłą uderzenia, VCA z ADSR, vibrato z LFO
+      i kółka, pitch bend, portamento, dryf; `Synth`: ostatni klawisz wygrywa, legato
+      wraca do trzymanego, sustain, all notes/sound off). `main.rs`: port MIDI i dwa
+      wyjścia, renderowanie do chwili każdego zdarzenia (co do próbki), samodzielne
+      łączenie ze sprzętem.
+      ✅ Testy: wysokość, strój oscylatorów i pitch bend, legato, sustain, siła uderzenia,
+      skrajne ustawienia wszystkich filtrów bez wybuchów, zakresy patcha i JSON, MIDI
+      z błędnymi bajtami; wszystko w `assert_no_alloc`. Uruchomione z serwerem JACK
+      (dummy): porty i połączenia działają.
+    - 10c. polifonia (stała pula głosów,
       kradzież najstarszego/najcichszego, mono/legato/unison, portamento); 10d. okno
       i presety; 10e. węzeł sieciowy; 10f. efekty, MIDI learn, LFO zsynchronizowane z tempem.
