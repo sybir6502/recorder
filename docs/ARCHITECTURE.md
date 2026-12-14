@@ -386,4 +386,19 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
       przy 4-krotnym przesterowaniu, chorus (szerokość, wyłączanie bez trzasku), echo
       (powtórzenia, wybrzmiewanie po wyłączeniu), wymiana pogłosu przez kolejki,
       wszystkie presety fabryczne z efektami poniżej sufitu; w `assert_no_alloc`.
-    - 10g. MIDI learn, LFO zsynchronizowane z tempem.
+    - 10g. MIDI learn i LFO w tempie. Tabela `learn::Param` (makro: nazwa, zakres,
+      skala liniowa/logarytmiczna, pole patcha) opisuje każdą płynną gałkę; okno rysuje
+      z niej suwaki, a wartość CC 0-127 przebiega cały zakres jak suwak. Wątek audio
+      przekazuje oknu każdą zmianę CC kolejką `rtrb`; okno przypisuje (uczenie) albo
+      zmienia patch i odsyła go jak przy ruchu myszą. Mapa CC → gałka jest w konfiguracji
+      (należy do klawiatury), nieznane wpisy z innych wersji są pomijane. LFO: pole
+      `lfo_sync` (4 takty … 1/32, triole, 1/8 z kropką) zamiast tempa w Hz. Tempo:
+      ustawione w oknie albo z zegara MIDI (średni odstęp 24 ostatnich taktów zegara,
+      więc nowe tempo jest właściwe po jednej ćwierćnucie; po 0,5 s bez zegara wraca
+      ustawione). Zmiana tempa nie przestawia fazy LFO. Tempo z recordera - gdy protokół
+      je przeniesie (etap 6).
+      ✅ Testy: każda gałka przebiega swój zakres w granicach patcha, mapa (jedna gałka -
+      jeden CC, wczytywanie z nieznanymi wpisami), LFO za tempem bez alokacji, zegar MIDI
+      140 BPM z zakłóceniami i powrót do tempa okna. W oknie na Xvfb ze źródłem MIDI
+      w JACK: uczenie CC74 → odcięcie, przypisanie po restarcie, synchro 1/8 przy 120
+      i przy zegarze 133 BPM.
