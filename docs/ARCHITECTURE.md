@@ -373,4 +373,17 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
       ✅ Test end-to-end na Xvfb z JACK dummy i prawdziwym recorderem: wykrycie,
       dołączenie, sygnał na ścieżkach 3-4 konsoli, stan NAGRYWANIE w kcompanion,
       nagrane `take-001/track-03.wav` i `track-04.wav` z dźwiękiem.
-    - 10f. efekty, limiter na wyjściu, MIDI learn, LFO zsynchronizowane z tempem.
+    - 10f. Efekty i limiter. Łańcuch za głosami (`kcompanion::fx`): korektor
+      trzypasmowy (`dsp::Eq`) na mono, `dsp::StereoChorus` (nowy: dwie kopie przemiatane
+      w przeciwnych kierunkach, mono → stereo), echo i pogłos jako wysyłki (płynnie
+      ściszane wejście, ogon wybrzmiewa, efekt cichy i wyłączony nie jest liczony),
+      na końcu `dsp::Limiter` z sufitem −1 dBFS. Efekty są częścią patcha (presety
+      fabryczne je mają, stare pliki wczytują się z efektami wyłączonymi). Pogłos przy
+      zmianie gałek budowany jest w wątku okna (`engine::Remote`, nie częściej niż co
+      100 ms) i przekazywany kolejką; zużyte jednostki wracają drugą kolejką. Silnik
+      i sieć są teraz stereo (recorder z jednym kanałem dostaje lewy).
+      ✅ Testy: bez efektów wyjście = sygnał głosów (opóźniony o look-ahead), limiter
+      przy 4-krotnym przesterowaniu, chorus (szerokość, wyłączanie bez trzasku), echo
+      (powtórzenia, wybrzmiewanie po wyłączeniu), wymiana pogłosu przez kolejki,
+      wszystkie presety fabryczne z efektami poniżej sufitu; w `assert_no_alloc`.
+    - 10g. MIDI learn, LFO zsynchronizowane z tempem.
