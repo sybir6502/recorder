@@ -413,5 +413,5 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
       zmianie, stare sesje; w kcompanion kolejność źródeł tempa. Na Xvfb z prawdziwym
       recorderem: zmiana 120 → 90 BPM w recorderze widoczna w kcompanion („Tempo sesji”),
       po rozłączeniu wraca tempo z okna.
-      Do zrobienia w innych węzłach: `link.rs` (wspólny z acompanion i gcompanion)
-      dostał pole `tempo`; looper może z niego brać tempo i siatkę taktów.
+      `link.rs` z polem `tempo` przeniesiony też do acompanion i gcompanion (na razie
+      tylko odbiór); looper może brać z pakietu tempo i siatkę taktów.
