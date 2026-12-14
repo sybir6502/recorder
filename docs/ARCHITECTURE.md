@@ -23,7 +23,7 @@ miksuje i rozsyła każdemu muzykowi jego miks odsłuchowy. Linux (PipeWire prze
 ## Sieć
 
 ```
- węzeł: acompanion / lanbridge / looper         recorder (osobna maszyna, zegar)
+ węzeł: acompanion / gcompanion / lanbridge     recorder (osobna maszyna, zegar)
 ┌──────────────────────────┐   audio UDP   ┌────────────────────────────────────┐
 │ wejścia → nadajnik ───────┼──────────────▶│ odbiornik → ścieżki 1-16 → dysk     │
 │                           │               │             ↓                       │
@@ -139,7 +139,7 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
 |---|---|---|
 | `crates/netaudio` | protokół: pakiety, nadajnik, odbiornik z buforem i dopasowaniem zegara, historia odtwarzania; bez JACK | etap 4 |
 | `crates/lanbridge` | mostek JACK ↔ sieć: dowolny program jako węzeł | etap 4 |
-| `crates/dsp` | korektor, limiter, rampy, bramka, kompresor, echo, pogłos (`fundsp`); bez JACK | etap 5 |
+| `crates/dsp` | korektor, limiter, rampy, bramka, kompresor, echo, pogłos (`fundsp`), efekty gitarowe (przestery z nadpróbkowaniem, wah, chorus, flanger, łańcuch `Pedalboard`); bez JACK | etap 5, 9 |
 | `crates/engine` | ścieżki, nagrywanie, odtwarzanie (czytnik), wstawki, mikser, efekty, odsłuchy, transport; bez JACK, testy offline | etap 7 |
 | `crates/recorder` | aplikacja: JACK, odbiorniki sieciowe, sesje, okno (egui): projekty, transport, wstawka, konsola, korektor, efekty, oś czasu z edycją, etykietami, kopiami i nazwami ścieżek | etap 7 |
 
@@ -297,3 +297,10 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
    ✅ Recorder rozgłasza projekt i wejścia (sprawdzone odbiorem w sieci); kodowanie
    i dekodowanie nowych wiadomości w testach. Ogłoszenia i transport przeniesione
    z pętli okna do osobnego wątku (przy ukrytym oknie drugi komputer nie widział recordera).
+   ✅ Sprawdzone w sieci lokalnej: acompanion na drugim komputerze sam znalazł recorder.
+9. Program dla gitarzysty `gcompanion` (osobne repozytorium): to samo co acompanion
+   (jeden kanał) plus łańcuch efektów z `dsp::Pedalboard`: wah (pozycja z pedału MIDI;
+   program sam przyjmuje pierwszy poruszony kontroler), fuzz oktawowy, fuzz, boost,
+   overdrive, distortion, chorus, flanger, delay; kolejność i włączenie każdego efektu
+   wybiera gitarzysta, przełączanie bez trzasków. Przestery liczone przy 4× częstotliwości
+   próbkowania (filtry Butterwortha 8. rzędu), żeby harmoniczne nie zawijały się w pasmo.

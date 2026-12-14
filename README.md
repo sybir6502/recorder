@@ -13,7 +13,8 @@ Założenia i plan: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
 protokół: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 Program dla muzyka bez wiersza poleceń (sam znajduje recorder w sieci):
-[acompanion](https://github.com/sybir6502/acompanion).
+[acompanion](https://github.com/sybir6502/acompanion); dla gitarzysty, z efektami:
+[gcompanion](https://github.com/sybir6502/gcompanion).
 
 Uwaga: wszystkie programy muszą mówić tą samą wersją protokołu (teraz 4) - po aktualizacji
 przebuduj `lanbridge` także na komputerach muzyków.
