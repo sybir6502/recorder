@@ -2,6 +2,7 @@
 //! network streams (lanbridge, looper) into a session directory and mixes them; operated
 //! from its window.
 
+mod announce;
 mod gui;
 mod project;
 mod session;

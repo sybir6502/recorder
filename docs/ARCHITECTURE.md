@@ -43,7 +43,9 @@ miksuje i rozsyła każdemu muzykowi jego miks odsłuchowy. Linux (PipeWire prze
 - **Odnajdywanie**: recorder co sekundę rozgłasza w sieci lokalnej (UDP 9499) nazwę
   projektu i swoje wejścia sieciowe z informacją, które są zajęte i przez kogo. Węzeł
   `acompanion` (osobne repozytorium, program dla muzyka) sam znajduje recorder i wolne
-  wejście; `lanbridge` dostaje adres z wiersza poleceń.
+  wejście; `lanbridge` dostaje adres z wiersza poleceń. Ogłoszenia i stan transportu
+  wysyła osobny wątek recordera (`announce.rs`), niezależny od okna: okno zminimalizowane
+  lub ukryte (Wayland) nie jest odświeżane, więc jego pętla nie może tego robić.
 - **Wątki**: gniazda obsługują osobne wątki; callback JACK widzi tylko kolejki `rtrb`.
   Wątki sieciowe mają priorytet czasu rzeczywistego tuż pod wątkiem audio (`netaudio::rt`):
   `SCHED_FIFO`, gdy pozwala `RLIMIT_RTPRIO` (np. grupa `pipewire`), w przeciwnym razie
@@ -293,4 +295,5 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
    ogłoszenia wejść (Announce) i stan transportu (Transport); strumień z mniejszą liczbą
    kanałów niż wejście (sam mikrofon) zostawia pozostałe ścieżki ciche.
    ✅ Recorder rozgłasza projekt i wejścia (sprawdzone odbiorem w sieci); kodowanie
-   i dekodowanie nowych wiadomości w testach.
+   i dekodowanie nowych wiadomości w testach. Ogłoszenia i transport przeniesione
+   z pętli okna do osobnego wątku (przy ukrytym oknie drugi komputer nie widział recordera).

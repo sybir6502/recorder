@@ -6,6 +6,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
+
+use crate::announce::{self, Announcer};
 use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use engine::dsp::eq::{
     GRAPHIC_BANDS, GRAPHIC_FREQS, GRAPHIC_MAX_DB, MAX_FREQ, MAX_Q, MIN_FREQ, MIN_Q, PARAM_MAX_DB,
@@ -130,33 +132,18 @@ impl Meter {
 struct Node {
     link: NetLink,
     hello: Option<netaudio::Hello>,
-    /// Packets received so far and when that count last grew (a stream is coming in).
-    packets: u64,
-    last_packet: Option<Instant>,
 }
 
-impl Node {
-    /// A stream came in lately, so the input is taken.
-    fn busy(&self) -> bool {
-        self.last_packet
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
-    }
-}
-
-/// How often the track list goes to every node, and the announcement to the network.
+/// How often the track list goes to every node.
 const TRACKS_EVERY: Duration = Duration::from_secs(1);
-/// How often the transport state goes to every node (and at once on a change).
-const TRANSPORT_EVERY: Duration = Duration::from_millis(500);
 
 struct Gui<'a> {
     view: &'a View,
     nodes: Vec<Node>,
     control_stream: u32,
     control_seq: u32,
-    /// Broadcasts the announcement (none if the socket could not be made).
-    announcer: Option<std::net::UdpSocket>,
-    /// The transport state sent last, and when.
-    transport_sent: (netaudio::Transport, Instant),
+    /// Announces the session and sends the transport state (none if it could not start).
+    announcer: Option<&'a Announcer>,
     last_tracks: Instant,
     control: &'a mut Control,
     session: &'a mut Session,
@@ -252,6 +239,29 @@ pub fn run(
     } else {
         String::new()
     };
+    // Input `i` of the announcer is node `i`, so all of them or none.
+    let inputs: Option<Vec<_>> = session
+        .network
+        .iter()
+        .zip(&links)
+        .map(|(net, link)| {
+            Some(announce::Input {
+                port: net.port,
+                channels: net.channels as u8,
+                stats: link.stats.clone(),
+                peer: link.peer.clone(),
+                socket: link.socket.try_clone().ok()?,
+            })
+        })
+        .collect();
+    let announcer = inputs.and_then(|inputs| {
+        Announcer::start(
+            &project::project_name(dir),
+            view.sample_rate,
+            control.status.clone(),
+            inputs,
+        )
+    });
     let result = eframe::run_native(
         "recorder",
         options,
@@ -261,19 +271,11 @@ pub fn run(
                 view,
                 nodes: links
                     .into_iter()
-                    .map(|link| Node {
-                        link,
-                        hello: None,
-                        packets: 0,
-                        last_packet: None,
-                    })
+                    .map(|link| Node { link, hello: None })
                     .collect(),
                 control_stream: netaudio::random_stream_id(),
                 control_seq: 0,
-                announcer: std::net::UdpSocket::bind("0.0.0.0:0")
-                    .and_then(|s| s.set_broadcast(true).map(|()| s))
-                    .ok(),
-                transport_sent: (netaudio::Transport::default(), Instant::now()),
+                announcer: announcer.as_ref(),
                 last_tracks: Instant::now() - TRACKS_EVERY,
                 control,
                 session: &mut *session,
@@ -635,21 +637,15 @@ impl Gui<'_> {
             }
             if changed {
                 self.send_monitor(i);
+                if let (Some(a), Some(h)) = (self.announcer, self.nodes[i].hello) {
+                    a.set_name(i, h.name);
+                }
             }
         }
-        for node in &mut self.nodes {
-            let packets = node.link.stats.packets.load(Relaxed);
-            if packets != node.packets {
-                node.packets = packets;
-                node.last_packet = Some(Instant::now());
-            }
-        }
-        self.send_transport();
         if self.last_tracks.elapsed() < TRACKS_EVERY {
             return;
         }
         self.last_tracks = Instant::now();
-        self.announce();
         let mut buf = [0u8; 1500];
         for (i, node) in self.nodes.iter().enumerate() {
             let Some(peer) = node.link.peer.get() else {
@@ -672,68 +668,6 @@ impl Gui<'_> {
             self.control_seq = self.control_seq.wrapping_add(1);
             let n = netaudio::encode_tracks(self.control_stream, self.control_seq, &list, &mut buf);
             let _ = node.link.socket.send_to(&buf[..n], peer);
-        }
-    }
-
-    /// Broadcasts the session and its network inputs, so nodes find a free input.
-    fn announce(&mut self) {
-        let Some(socket) = &self.announcer else {
-            return;
-        };
-        let mut a = netaudio::Announce {
-            name: netaudio::Name::new(&project::project_name(self.dir)),
-            rate: self.view.sample_rate,
-            ..Default::default()
-        };
-        for (info, (net, node)) in a
-            .inputs
-            .iter_mut()
-            .zip(self.session.network.iter().zip(&self.nodes))
-        {
-            info.port = net.port;
-            info.channels = net.channels as u8;
-            if node.busy() {
-                info.flags |= netaudio::INPUT_BUSY;
-                info.name = node.hello.map(|h| h.name).unwrap_or_default();
-            }
-            a.count += 1;
-        }
-        self.control_seq = self.control_seq.wrapping_add(1);
-        let mut buf = [0u8; netaudio::packet::MAX_DATAGRAM];
-        let n = netaudio::encode_announce(self.control_stream, self.control_seq, &a, &mut buf);
-        let to = std::net::SocketAddr::from(([255, 255, 255, 255], netaudio::DISCOVERY_PORT));
-        let _ = socket.send_to(&buf[..n], to);
-    }
-
-    /// Tells every node what the transport does: at once on a change, else now and then.
-    fn send_transport(&mut self) {
-        let mut flags = 0;
-        if self.playing() {
-            flags |= netaudio::TRANSPORT_PLAYING;
-        }
-        if self.recording() {
-            // Recording plays the timeline too.
-            flags |= netaudio::TRANSPORT_RECORDING | netaudio::TRANSPORT_PLAYING;
-        }
-        let t = netaudio::Transport {
-            flags,
-            position: self.control.status.timeline.load(Relaxed),
-            rate: self.view.sample_rate,
-        };
-        let (sent, when) = self.transport_sent;
-        if t.flags == sent.flags && when.elapsed() < TRANSPORT_EVERY {
-            return;
-        }
-        self.transport_sent = (t, Instant::now());
-        self.control_seq = self.control_seq.wrapping_add(1);
-        let mut buf = [0u8; 64];
-        let n = netaudio::encode_transport(self.control_stream, self.control_seq, &t, &mut buf);
-        for node in &self.nodes {
-            if let Some(peer) = node.link.peer.get()
-                && node.busy()
-            {
-                let _ = node.link.socket.send_to(&buf[..n], peer);
-            }
         }
     }
 
