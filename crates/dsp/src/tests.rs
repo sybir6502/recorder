@@ -494,3 +494,204 @@ fn disabled_compressor_is_transparent_and_settings_are_clamped() {
     c.process(&mut bad);
     assert!(c.reduction_db().is_finite());
 }
+
+// Guitar pedals.
+
+/// Level of `freq` in a drive's output for a sine in, dB relative to the input sine.
+fn drive_out(kind: DriveKind, s: DriveSettings, freq: f32, amp: f32) -> Vec<f32> {
+    let mut d = Drive::new(kind, FS);
+    d.set(&s);
+    d.reset();
+    let mut x = sine(freq, amp, FS as usize);
+    assert_no_alloc(|| {
+        for block in x.chunks_mut(128) {
+            d.process(block);
+        }
+    });
+    x.split_off(FS as usize / 2)
+}
+
+#[test]
+fn clean_boost_is_transparent_at_zero_drive() {
+    let s = DriveSettings {
+        drive: 0.0,
+        tone: 0.5,
+        level_db: 0.0,
+    };
+    let y = drive_out(DriveKind::Boost, s, 1000.0, 0.3);
+    let g = db(amplitude(&y, 1000.0) / 0.3);
+    assert!(g.abs() < 0.2, "{g} dB");
+    let s = DriveSettings { drive: 1.0, ..s };
+    let g = db(amplitude(&drive_out(DriveKind::Boost, s, 1000.0, 0.01), 1000.0) / 0.01);
+    assert!((g - 24.0).abs() < 0.5, "{g} dB");
+}
+
+#[test]
+fn drives_add_harmonics_without_aliasing() {
+    let s = DriveSettings {
+        drive: 0.8,
+        ..DriveSettings::default()
+    };
+    for kind in [
+        DriveKind::Overdrive,
+        DriveKind::Distortion,
+        DriveKind::Fuzz,
+        DriveKind::OctaveFuzz,
+    ] {
+        let y = drive_out(kind, s, 1000.0, 0.2);
+        let fundamental = amplitude(&y, 1000.0);
+        let harmonics = amplitude(&y, 2000.0).max(amplitude(&y, 3000.0));
+        assert!(
+            harmonics > 0.1 * fundamental,
+            "{kind:?}: {harmonics} vs {fundamental}"
+        );
+        assert!(peak(&y) < 2.0, "{kind:?}: peak {}", peak(&y));
+        // The highest note of a guitar (E6, rounded to fit the window): its harmonics
+        // above half the sample rate must not come back between the harmonics.
+        let f0 = 1320.0;
+        let y = drive_out(kind, s, f0, 0.3);
+        let reference = (1..8)
+            .map(|n| amplitude(&y, f0 * n as f32))
+            .fold(0.0, f32::max);
+        for k in 0..17 {
+            let between = f0 * (k as f32 + 0.5);
+            let a = db(amplitude(&y, between) / reference);
+            assert!(a < -50.0, "{kind:?}: {a} dB at {between} Hz");
+        }
+    }
+}
+
+#[test]
+fn octave_fuzz_adds_the_octave() {
+    let s = DriveSettings {
+        drive: 0.3,
+        ..DriveSettings::default()
+    };
+    let octave = |kind| {
+        let y = drive_out(kind, s, 440.0, 0.2);
+        amplitude(&y, 880.0) / amplitude(&y, 440.0)
+    };
+    assert!(
+        octave(DriveKind::OctaveFuzz) > 3.0 * octave(DriveKind::Fuzz),
+        "{} vs {}",
+        octave(DriveKind::OctaveFuzz),
+        octave(DriveKind::Fuzz)
+    );
+}
+
+#[test]
+fn wah_follows_the_pedal() {
+    let level = |position: f32, freq: f32| {
+        let mut w = Wah::new(FS);
+        w.set_position(position);
+        w.reset();
+        let mut x = sine(freq, 0.1, FS as usize / 2);
+        assert_no_alloc(|| w.process(&mut x));
+        db(amplitude(&x[FS as usize / 4..], freq) / 0.1)
+    };
+    // Heel down: the peak (+6 dB) is low; toe down: high.
+    assert!((level(0.0, 400.0) - 6.0).abs() < 0.5);
+    assert!((level(1.0, 2200.0) - 6.0).abs() < 0.5);
+    assert!(level(0.0, 2200.0) < -6.0);
+    assert!(level(1.0, 400.0) < -6.0);
+}
+
+#[test]
+fn modulations_stay_bounded_and_dry_at_zero_mix() {
+    let x = sine(440.0, 0.5, FS as usize);
+    let mut c = Chorus::new(FS);
+    let mut f = Flanger::new(FS);
+    f.set(&FlangerSettings {
+        feedback: 0.9,
+        depth: 1.0,
+        rate_hz: 5.0,
+        mix: 0.5,
+    });
+    let (mut a, mut b) = (x.clone(), x.clone());
+    assert_no_alloc(|| {
+        c.process(&mut a);
+        f.process(&mut b);
+    });
+    assert!(a.iter().chain(&b).all(|v| v.is_finite() && v.abs() < 3.0));
+    assert!(a != x && b != x);
+    c.set(&ChorusSettings {
+        mix: 0.0,
+        ..ChorusSettings::default()
+    });
+    let mut a = x.clone();
+    c.process(&mut a);
+    assert_eq!(a, x);
+}
+
+#[test]
+fn pedalboard_off_is_transparent_and_switches_without_clicks() {
+    let mut board = Pedalboard::new(FS, 256);
+    let x = sine(220.0, 0.2, FS as usize);
+    let mut y = x.clone();
+    // Longer than a block: processed in pieces.
+    assert_no_alloc(|| board.process(&mut y));
+    assert_eq!(y, x);
+
+    let mut s = PedalboardSettings::default();
+    let mut y = x.clone();
+    let steps: [&dyn Fn(&mut PedalboardSettings); 6] = [
+        &|s| s.on[Pedal::Chorus.index()] = true,
+        &|s| s.on[Pedal::Delay.index()] = true,
+        &|s| s.on[Pedal::Wah.index()] = true,
+        &|s| s.order.reverse(),
+        &|s| s.on[Pedal::Wah.index()] = false,
+        &|s| s.on = [false; PEDALS],
+    ];
+    let chunk = y.len() / steps.len();
+    assert_no_alloc(|| {
+        for (k, step) in steps.iter().enumerate() {
+            step(&mut s);
+            board.set(&s);
+            for block in y[k * chunk..(k + 1) * chunk].chunks_mut(64) {
+                board.process(block);
+            }
+        }
+    });
+    assert!(y.iter().all(|v| v.is_finite()));
+    // No step of the signal: a click would be a jump far beyond a sample-to-sample change
+    // of the input.
+    let jump = y
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0, f32::max);
+    let w = 2.0 * PI * 220.0 / SR;
+    assert!(jump < 0.2 * w * 4.0, "jump {jump}");
+    assert_eq!(board.settings().order[0], Pedal::Delay);
+}
+
+#[test]
+fn pedalboard_settings_are_clamped() {
+    let mut s = PedalboardSettings::default();
+    s.order[0] = Pedal::Delay;
+    s.delay_mix = f32::NAN;
+    s.fuzz.drive = 9.0;
+    s.delay.ping_pong = true;
+    let c = s.clamped();
+    assert_eq!(c.order, Pedal::ALL);
+    assert_eq!(c.delay_mix, PedalboardSettings::default().delay_mix);
+    assert_eq!(c.fuzz.drive, 1.0);
+    assert!(!c.delay.ping_pong);
+}
+
+#[test]
+#[ignore = "timing; run with --ignored --nocapture"]
+fn pedalboard_cost() {
+    let mut board = Pedalboard::new(FS, 256);
+    board.set(&PedalboardSettings {
+        on: [true; PEDALS],
+        ..PedalboardSettings::default()
+    });
+    let mut x = sine(200.0, 0.3, FS as usize * 10);
+    let t = std::time::Instant::now();
+    board.process(&mut x);
+    let cost = t.elapsed().as_secs_f32() / 10.0;
+    println!(
+        "CPU per second of audio, every pedal on: {:.1}%",
+        cost * 100.0
+    );
+}

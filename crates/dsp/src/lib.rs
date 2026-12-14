@@ -1,4 +1,5 @@
-//! Allocation-free audio DSP shared by the recorder and the looper.
+//! Allocation-free audio DSP shared by the recorder, the looper and gcompanion (guitar
+//! pedals: [`pedalboard`]).
 //!
 //! Everything that processes samples (`process` methods, `Ramp::tick` and so on) is safe
 //! for a real-time audio thread: no allocation, locks, I/O or panics. Constructors may
@@ -12,20 +13,29 @@
 pub mod biquad;
 pub mod compressor;
 pub mod delay;
+pub mod drive;
 pub mod eq;
 pub mod gate;
 pub mod limiter;
+pub mod modulation;
+pub mod oversample;
+pub mod pedalboard;
 pub mod ramp;
 pub mod reverb;
+pub mod wah;
 
 pub use biquad::{Biquad, Coefs};
 pub use compressor::{Compressor, CompressorSettings};
 pub use delay::{Delay, DelaySettings};
+pub use drive::{Drive, DriveKind, DriveSettings};
 pub use eq::{Cut, Eq, EqSettings, ParamBand, Shape};
 pub use gate::{Gate, GateSettings};
 pub use limiter::Limiter;
+pub use modulation::{Chorus, ChorusSettings, Flanger, FlangerSettings};
+pub use pedalboard::{PEDALS, Pedal, Pedalboard, PedalboardSettings};
 pub use ramp::{Ramp, pan_gains};
 pub use reverb::{Reverb, ReverbSettings, ReverbUnit};
+pub use wah::{Wah, WahSettings};
 
 /// Converts decibels to a linear gain factor.
 pub fn db_to_gain(db: f32) -> f32 {
