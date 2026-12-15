@@ -304,6 +304,7 @@ fn main() -> Result<()> {
                     })
                 });
                 let monitors = &mut pairs.as_flattened_mut()[..2 * n_mon];
+                engine.set_stream_clock(clock);
                 engine.process_with_monitors(
                     &inputs[..slot_map.len()],
                     &mut outs,

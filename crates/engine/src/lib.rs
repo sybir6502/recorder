@@ -233,6 +233,11 @@ pub struct Status {
     pub playing: AtomicBool,
     /// Transport position, frames on the timeline.
     pub timeline: AtomicU64,
+    /// While the transport moves: the stream frame (host clock, see
+    /// [`Engine::set_stream_clock`]) at which the mixes carry timeline frame 0, i.e.
+    /// stream frame minus timeline position (wrapping; the output delay included), as of
+    /// the last block. Nodes playing in time get it in the Sync message.
+    pub sync_offset: AtomicU64,
     /// Timeline position where the current (or last) take starts.
     pub take_start: AtomicU64,
     /// Played frames the reader had not delivered in time (heard as silence).

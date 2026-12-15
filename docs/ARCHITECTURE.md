@@ -415,3 +415,32 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
       po rozłączeniu wraca tempo z okna.
       `link.rs` z polem `tempo` przeniesiony też do acompanion i gcompanion (na razie
       tylko odbiór); looper może brać z pakietu tempo i siatkę taktów.
+11. Automat perkusyjny `pcompanion` (osobne repozytorium, `dsp` i `netaudio` ze ścieżki
+    `../recorder/crates/...` jak kcompanion): węzeł jak kcompanion, grający w tempie
+    i w takt osi czasu recordera. Decyzje: dźwięki wbudowane (syntezowane w programie,
+    działają od pierwszego uruchomienia, bez kłopotów z licencją) i zestawy sampli WAV
+    (katalog z plikiem opisu: instrumenty, autor, licencja); tempo i start/stop
+    z recordera (bez recordera własne tempo i transport); pady AKAI LPD8 do grania na
+    żywo i dogrywania do wzorca.
+    - 11a. Synchronizacja co do próbki: pakiet Sync (`kind` 10) zaraz po Transport -
+      pozycja osi czasu i ramka zegara miksu odsłuchowego, w której ten miks ją niesie
+      (z opóźnieniem limitera wyjść). Recorder: `Engine::set_stream_clock` przed każdym
+      blokiem, `Status::sync_offset`. Węzeł: pozycja osi w bloku = `position` +
+      (ramka miksu grana w tym bloku według historii odtwarzania − `clock`), a jego
+      strumień ma `heard` z tej samej historii, więc krok wzorca ląduje w nagraniu
+      dokładnie w swoim miejscu osi. Starsze węzły pomijają nowy pakiet.
+      ✅ Testy: kodowanie pakietu; w silniku materiał z pozycji `p` wychodzi w ramce
+      `p + offset` (z opóźnieniem limitera); wysyłka Sync razem z Transport.
+    - 11b. Biblioteka (bez JACK, testy offline): zestaw 16 instrumentów (wbudowany
+      syntezowany i z plików WAV, przeliczanych na częstotliwość próbkowania programu),
+      odtwarzanie z głośnością, panoramą, strojem, skróceniem wybrzmiewania i grupami
+      wyciszania (hi-hat zamknięty ucina otwarty); wzorce 16 instrumentów × do 64
+      kroków z dynamiką kroków, akcentem i swingiem; sekwencer liczący kroki co do
+      próbki od początku siatki taktów; efekty z `dsp` (pogłos, kompresor, limiter).
+    - 11c. Węzeł JACK: `midi_in`, `out_l`/`out_r`, sieć jak w kcompanion (kopie
+      `link.rs`, `discovery.rs`, pasek sieci), stereo do recordera.
+    - 11d. Okno: siatka kroków, wzorce A-H, tempo, swing, ustawienia instrumentów,
+      wybór zestawu; granie i dogrywanie z LPD8 (pady 36-43, kanał 1 = instrumenty 1-8,
+      kanał 2 = 9-16) i z klawiatury komputera.
+    - 11e. Tryb piosenki (kolejka wzorców), więcej wyjść (instrumenty na osobne ścieżki
+      recordera).

@@ -21,9 +21,9 @@ pub use net::{
 };
 pub use packet::{
     Announce, AudioChunk, CUT_OFF, Control, DISCOVERY_PORT, Hello, INPUT_BUSY, InputInfo,
-    MAX_INPUTS, MAX_TRACKS, Name, SampleFormat, TRACK_ACTIVE, TRACK_OWN, TRANSPORT_PLAYING,
+    MAX_INPUTS, MAX_TRACKS, Name, SampleFormat, Sync, TRACK_ACTIVE, TRACK_OWN, TRANSPORT_PLAYING,
     TRANSPORT_RECORDING, Tempo, TrackInfo, Tracks, Transport, UNKNOWN, cut_code, encode_announce,
-    encode_hello, encode_tempo, encode_tracks, encode_transport,
+    encode_hello, encode_sync, encode_tempo, encode_tracks, encode_transport,
 };
 pub use receiver::{Playout, Receiver, ReceiverConfig};
 pub use rt::{Realtime, promote_current_thread};

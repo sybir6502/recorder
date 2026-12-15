@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use netaudio::{Announce, Name, Peer, Stats, Tempo, Transport};
+use netaudio::{Announce, Name, Peer, Stats, Sync, Tempo, Transport};
 
 /// How often the announcement goes out.
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(1);
@@ -153,6 +153,18 @@ impl State {
             self.seq = self.seq.wrapping_add(1);
             let n = netaudio::encode_transport(self.stream, self.seq, &t, &mut buf);
             self.to_musicians(&buf[..n], now);
+            // Where the timeline lies on the monitor mixes' clock, for nodes playing in
+            // time (both read here: the offset only changes on a jump or an xrun).
+            let offset = self.status.sync_offset.load(Relaxed);
+            let sync = Sync {
+                flags: t.flags,
+                position: t.position,
+                clock: t.position.wrapping_add(offset),
+                rate: t.rate,
+            };
+            self.seq = self.seq.wrapping_add(1);
+            let n = netaudio::encode_sync(self.stream, self.seq, &sync, &mut buf);
+            self.to_musicians(&buf[..n], now);
         }
         if tempo_due {
             self.tempo_sent = Some(tempo);
@@ -281,6 +293,7 @@ mod tests {
         stats.packets.store(10, Relaxed);
         status.recording.store(true, Relaxed);
         status.timeline.store(48_000, Relaxed);
+        status.sync_offset.store(1_000_000, Relaxed);
         s.tick(t0 + Duration::from_millis(100));
         let a = s.announcement(t0 + Duration::from_millis(100));
         assert_eq!(a.inputs[0].flags, netaudio::INPUT_BUSY);
@@ -294,6 +307,15 @@ mod tests {
                 assert_eq!(t.seconds(), 1.0);
             }
             other => panic!("expected the transport, got {other:?}"),
+        }
+        // Then where the timeline lies on the monitor mix's clock.
+        let (n, _) = listener.recv_from(&mut buf).unwrap();
+        match decode(&buf[..n], &mut chunk) {
+            Ok(Decoded::Control(Control::Sync(t))) => {
+                assert!(t.recording() && t.playing());
+                assert_eq!((t.position, t.clock), (48_000, 1_048_000));
+            }
+            other => panic!("expected the sync, got {other:?}"),
         }
         // Then the tempo.
         let (n, _) = listener.recv_from(&mut buf).unwrap();

@@ -27,8 +27,10 @@ const KIND_TRACKS: u8 = 6;
 const KIND_ANNOUNCE: u8 = 7;
 const KIND_TRANSPORT: u8 = 8;
 const KIND_TEMPO: u8 = 9;
+const KIND_SYNC: u8 = 10;
 /// Length of a [`Tempo`] message.
 const TEMPO_LEN: usize = 29;
+const SYNC_LEN: usize = 33;
 
 /// Slowest tempo a [`Tempo`] message may carry, thousandths of a BPM.
 pub const MIN_TEMPO_MILLI: u32 = 20_000;
@@ -362,6 +364,36 @@ impl Tempo {
     }
 }
 
+/// Recorder → node, with the transport state: which timeline position the monitor mix
+/// sent to this node carries at a frame of its stream clock. A node playing in time
+/// (a drum machine) places its notes on the timeline with it, to the sample: timeline
+/// position = `position` + (stream frame − `clock`) while the transport moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Sync {
+    /// [`TRANSPORT_PLAYING`], [`TRANSPORT_RECORDING`] (as in [`Transport`]).
+    pub flags: u8,
+    /// Timeline position, frames, at stream frame `clock`.
+    pub position: u64,
+    /// Frame of the monitor mix's stream clock (the `frame` of its audio packets).
+    pub clock: u64,
+    pub rate: u32,
+}
+
+impl Sync {
+    pub fn playing(&self) -> bool {
+        self.flags & TRANSPORT_PLAYING != 0
+    }
+
+    pub fn recording(&self) -> bool {
+        self.flags & TRANSPORT_RECORDING != 0
+    }
+
+    /// The timeline position at stream frame `frame` (while the transport moves).
+    pub fn position_at(&self, frame: f64) -> f64 {
+        self.position as f64 + (frame - self.clock as f64)
+    }
+}
+
 impl Default for Tempo {
     /// 120 BPM in 4/4 from the start of the timeline.
     fn default() -> Self {
@@ -380,6 +412,7 @@ pub enum Control {
     Announce(Announce),
     Transport(Transport),
     Tempo(Tempo),
+    Sync(Sync),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -559,6 +592,16 @@ pub fn encode_tempo(stream: u32, seq: u32, t: &Tempo, buf: &mut [u8]) -> usize {
     TEMPO_LEN
 }
 
+/// Encodes a [`Sync`] message.
+pub fn encode_sync(stream: u32, seq: u32, t: &Sync, buf: &mut [u8]) -> usize {
+    put_header(buf, KIND_SYNC, stream, seq);
+    buf[12] = t.flags;
+    buf[13..21].copy_from_slice(&t.position.to_le_bytes());
+    buf[21..29].copy_from_slice(&t.clock.to_le_bytes());
+    buf[29..33].copy_from_slice(&t.rate.to_le_bytes());
+    SYNC_LEN
+}
+
 /// Decodes a datagram. Audio goes into `chunk` (samples converted to f32); anything
 /// malformed is rejected without touching more than the chunk.
 pub fn decode(b: &[u8], chunk: &mut AudioChunk) -> Result<Decoded, DecodeError> {
@@ -727,6 +770,17 @@ pub fn decode(b: &[u8], chunk: &mut AudioChunk) -> Result<Decoded, DecodeError> 
                 return Err(DecodeError::BadHeader);
             }
             Ok(Decoded::Control(Control::Tempo(t)))
+        }
+        KIND_SYNC => {
+            if b.len() != SYNC_LEN {
+                return Err(DecodeError::BadLength);
+            }
+            Ok(Decoded::Control(Control::Sync(Sync {
+                flags: b[12],
+                position: u64_at(b, 13),
+                clock: u64_at(b, 21),
+                rate: u32_at(b, 29),
+            })))
         }
         KIND_NACK => Ok(Decoded::Ignored),
         k => Err(DecodeError::BadKind(k)),
@@ -950,6 +1004,22 @@ mod tests {
         assert!(t.playing() && t.recording());
         assert_eq!(t.seconds(), 2.0);
         assert!(decode(&buf[..n + 1], &mut chunk).is_err());
+
+        let t = Sync {
+            flags: TRANSPORT_PLAYING,
+            position: 480_000,
+            clock: 1 << 40,
+            rate: 48_000,
+        };
+        let n = encode_sync(5, 5, &t, &mut buf);
+        assert_eq!(n, SYNC_LEN);
+        assert_eq!(
+            decode(&buf[..n], &mut chunk),
+            Ok(Decoded::Control(Control::Sync(t)))
+        );
+        assert!(t.playing() && !t.recording());
+        assert_eq!(t.position_at((1u64 << 40) as f64 + 100.0), 480_100.0);
+        assert!(decode(&buf[..n - 1], &mut chunk).is_err());
 
         let t = Tempo::new(133.3333, 3, 4800, 48_000);
         assert_eq!((t.bpm_milli, t.beats_per_bar), (133_333, 3));

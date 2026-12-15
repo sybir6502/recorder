@@ -149,6 +149,8 @@ pub struct Engine {
     play: Playback,
     /// Transport position, frames on the timeline.
     position: u64,
+    /// The host's stream clock at the start of the next block.
+    stream_clock: u64,
     prefill: usize,
 }
 
@@ -193,6 +195,7 @@ impl Engine {
             trash,
             play,
             position: 0,
+            stream_clock: 0,
             prefill: (PREFILL_S * cfg.sample_rate as f32) as usize,
         }
     }
@@ -401,6 +404,12 @@ impl Engine {
         self.process_with_monitors(inputs, outs, &mut [], frames);
     }
 
+    /// The host's stream clock (the frame its monitor mixes are sent with) at the start
+    /// of the next block; call before each block to publish [`Status::sync_offset`].
+    pub fn set_stream_clock(&mut self, clock: u64) {
+        self.stream_clock = clock;
+    }
+
     /// Like [`Engine::process`], and renders the monitor mixes: `monitors[2m]` and
     /// `monitors[2m + 1]` get the left and right channel of mix `m` (mixes without
     /// buffers are skipped). Audio-thread safe.
@@ -416,6 +425,16 @@ impl Engine {
         }
         self.take_reverbs();
         self.advance_cue();
+        if self.play.state == Transport::Playing {
+            // The output limiters delay the mixes, so timeline frame `p` leaves at
+            // stream frame `p + offset`.
+            let latency = self.output_latency() as u64;
+            let offset = self
+                .stream_clock
+                .wrapping_add(latency)
+                .wrapping_sub(self.position);
+            self.status.sync_offset.store(offset, Relaxed);
+        }
         for o in outs.iter_mut() {
             o[..frames].fill(0.0);
         }

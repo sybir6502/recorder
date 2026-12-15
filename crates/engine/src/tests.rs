@@ -689,17 +689,24 @@ fn plays_clips_on_the_timeline_and_locates() {
         control.send(Command::Locate(from));
         control.send(Command::Play);
         let mut checked = 0;
-        for _ in 0..20_000 {
+        for i in 0..20_000u64 {
             let before = status.timeline.load(Relaxed);
+            // Any host clock: the output carries timeline frame `p` at `p + offset`.
+            let clock = 7_000_000 + i * BLOCK as u64;
+            engine.set_stream_clock(clock);
             assert_no_alloc(|| engine.process(&[], &mut [&mut l[..], &mut r[..]], BLOCK));
             if status.timeline.load(Relaxed) != before + BLOCK as u64 {
                 // Still cueing: the reader fills the queue meanwhile.
                 std::thread::sleep(std::time::Duration::from_micros(200));
                 continue;
             }
+            let offset = status.sync_offset.load(Relaxed);
+            assert_eq!(offset, clock + lat - before);
             for (k, &y) in l.iter().enumerate() {
                 // The master limiter delays the output by `lat`.
                 let p = before + k as u64;
+                // The same material by the stream clock and the sync offset.
+                assert_eq!((clock + k as u64).wrapping_sub(offset), p.wrapping_sub(lat));
                 if p >= from + lat {
                     assert!((y - expected(p - lat)).abs() < 1e-6, "at {p}: {y}");
                 }

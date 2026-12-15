@@ -26,7 +26,7 @@ Nagłówek wspólny (12 bajtów):
 |---|---|---|
 | 0-1 | `magic` | `"NA"` |
 | 2 | `version` | 4 (pakiety innej wersji są odrzucane) |
-| 3 | `kind` | 1 Audio, 2 Nack, 3 Ping, 4 Pong, 5 Hello, 6 Tracks, 7 Announce, 8 Transport, 9 Tempo |
+| 3 | `kind` | 1 Audio, 2 Nack, 3 Ping, 4 Pong, 5 Hello, 6 Tracks, 7 Announce, 8 Transport, 9 Tempo, 10 Sync |
 | 4-7 | `stream` | identyfikator strumienia |
 | 8-11 | `seq` | numer pakietu w strumieniu (zawija się); Ping/Pong: numer pingu |
 
@@ -107,6 +107,17 @@ Recorder → węzeł, razem z Transport (co 0,5 s) i od razu po zmianie: `bpm_mi
 tempo × 1000, 20 000-300 000), `beats_per_bar` (u8, ćwierćnut w takcie, 1-16), `origin`
 (u64, pozycja na osi czasu w ramkach, w której zaczyna się pierwszy takt; na razie 0),
 `rate` (u32, Hz). Razem 29 bajtów. Wartości spoza zakresów - pakiet odrzucony.
+
+### Sync (`kind` = 10) - oś czasu na zegarze miksu odsłuchowego
+
+Recorder → węzeł, zaraz po każdym Transport: `flags` (jak w Transport), `position` (u64,
+pozycja na osi czasu w ramkach), `clock` (u64, ramka zegara strumienia miksu odsłuchowego,
+czyli pole `frame` jego pakietów Audio, w której ten miks niesie materiał z pozycji
+`position`; opóźnienie limitera wyjść jest wliczone), `rate` (u32, Hz). Razem 33 bajty.
+Podczas odtwarzania pozycja osi czasu w ramce strumienia `f` to `position + (f − clock)`.
+Węzeł grający w rytm (automat perkusyjny) wie z historii odtwarzania, którą ramkę miksu
+słychać w danym bloku, więc stawia nuty na osi czasu co do próbki; nagranie węzła
+wyrównane po `heard` trafia wtedy dokładnie w te miejsca osi.
 
 Dodane w wersji 4 bez zmiany numeru: węzły zbudowane wcześniej odrzucają nieznany
 `kind` (w statystykach liczy się jako uszkodzony pakiet) i działają dalej, więc
