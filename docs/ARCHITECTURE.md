@@ -437,10 +437,35 @@ a okno egui (winit) nie może wystartować drugi raz w tym samym procesie.
       wyciszania (hi-hat zamknięty ucina otwarty); wzorce 16 instrumentów × do 64
       kroków z dynamiką kroków, akcentem i swingiem; sekwencer liczący kroki co do
       próbki od początku siatki taktów; efekty z `dsp` (pogłos, kompresor, limiter).
+      ✅ Wbudowany zestaw 16 instrumentów syntezowanych z `dsp::synth` (stopa i tomy:
+      sinus z opadającą wysokością; werbel, klaśnięcie, shaker: szum przez `Svf`;
+      hi-haty, talerze, tamburyn: sześć prostokątów jak w analogowych automatach);
+      zestawy WAV z `kit.json` albo rozpoznawane po nazwach plików, przeliczane przez
+      `rubato`. Sekwencer w ćwierćnutach: z recorderem pozycja z osi czasu, sam -
+      własny licznik; kroki co do próbki, spóźnione po starcie lub skoku do 30 ms
+      jeszcze grają, skok > 10 ms ustawia sekwencer od nowa (wzorce ułożone od początku
+      siatki). Kolejny wzorzec startuje po końcu bieżącego. Limiter opóźnia wyjście,
+      więc z recorderem sekwencer gra o tyle do przodu. Kompresor - później.
+      ✅ Testy: kroki co do próbki sam i na osi czasu recordera (start w połowie taktu,
+      stop), swing, skok na osi bez grania kroków pomiędzy, dogrywanie z padów
+      (wyrównanie do kroku, bez podwójnego uderzenia), kolejka wzorców, ucinanie
+      hi-hatu, wyciszenie i solo, strój i wybrzmienie, zestawy WAV i `kit.json`, zapis
+      ustawień; wszystko w `assert_no_alloc`. `cargo run --example render` nagrywa
+      wzorce do WAV bez JACK.
     - 11c. Węzeł JACK: `midi_in`, `out_l`/`out_r`, sieć jak w kcompanion (kopie
       `link.rs`, `discovery.rs`, pasek sieci), stereo do recordera.
+      ✅ Callback: najpierw miks z sieci, z historii odtwarzania i Sync pozycja osi,
+      potem silnik; `heard` strumienia bez opóźnienia (perkusja i miks wychodzą
+      razem). Porty i połączenia sprawdzone w trybie `--headless`.
+      Do zrobienia: próba z recorderem w sieci (czy nagrana perkusja leży na taktach).
     - 11d. Okno: siatka kroków, wzorce A-H, tempo, swing, ustawienia instrumentów,
       wybór zestawu; granie i dogrywanie z LPD8 (pady 36-43, kanał 1 = instrumenty 1-8,
       kanał 2 = 9-16) i z klawiatury komputera.
+      ✅ Okno: przyciski Start/„Graj z recorderem”, Dogrywaj, pozycja takt.ćwierćnuta,
+      tempo (sesji albo własne), wzorce A-H (kolejka, Shift - od razu, kopiuj/wyczyść),
+      długość 8-64, podział 1/16, triola, 1/8, swing; siatka z akcentami i malowaniem
+      przeciąganiem, M/S; panel instrumentu, wybór zestawu z licencją, pogłos, limiter,
+      ustawienia padów i podpowiedź nieprzypisanej nuty; ikona.
+      Do zrobienia: sprawdzenie okna na ekranie i z LPD8.
     - 11e. Tryb piosenki (kolejka wzorców), więcej wyjść (instrumenty na osobne ścieżki
       recordera).
