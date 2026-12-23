@@ -122,6 +122,54 @@ impl TempoSetting {
             beats_per_bar: t.beats_per_bar,
         }
     }
+
+    /// Length of a beat, frames.
+    fn beat_frames(&self, sample_rate: u32) -> f64 {
+        sample_rate as f64 * 60.0 / self.bpm
+    }
+
+    /// Bar and beat (both from 1) at a timeline position; bar 1 starts at 0.
+    pub fn bar_beat(&self, frame: u64, sample_rate: u32) -> (u64, u64) {
+        // Half a frame more: a beat's rounded frame already belongs to it.
+        let beat = ((frame as f64 + 0.5) / self.beat_frames(sample_rate)) as u64;
+        let bar = self.beats_per_bar.max(1) as u64;
+        (beat / bar + 1, beat % bar + 1)
+    }
+
+    /// The start of the bar nearest to a timeline position.
+    pub fn nearest_bar(&self, frame: u64, sample_rate: u32) -> u64 {
+        let bar = self.beat_frames(sample_rate) * self.beats_per_bar.max(1) as f64;
+        ((frame as f64 / bar).round() * bar).round() as u64
+    }
+
+    /// Beats between grid lines at least `min_px` apart: 1, or 1, 2, 4, 8… bars.
+    pub fn grid_step(&self, px_per_beat: f64, min_px: f64) -> u64 {
+        if px_per_beat >= min_px {
+            return 1;
+        }
+        let mut step = self.beats_per_bar.max(1) as u64;
+        while step as f64 * px_per_beat < min_px && step < 1 << 32 {
+            step *= 2;
+        }
+        step
+    }
+}
+
+/// The bar grid in the window: whether it shows, and whether positions snap to bars.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GridSetting {
+    pub show: bool,
+    pub snap: bool,
+}
+
+impl Default for GridSetting {
+    fn default() -> Self {
+        GridSetting {
+            show: true,
+            snap: false,
+        }
+    }
 }
 
 /// The punch-in range set on the timeline (frames) and whether recording uses it.
@@ -199,6 +247,9 @@ pub struct Session {
     /// Tempo and metre for the nodes.
     #[serde(default)]
     pub tempo: TempoSetting,
+    /// The bar grid of the window.
+    #[serde(default)]
+    pub grid: GridSetting,
 }
 
 fn no_copies(copies: &[Option<usize>]) -> bool {
@@ -254,6 +305,7 @@ impl Default for Session {
             effects: Effects::default(),
             monitors: Vec::new(),
             tempo: TempoSetting::default(),
+            grid: GridSetting::default(),
         };
         s.complete_mix();
         s
@@ -300,6 +352,7 @@ impl Session {
             network: self.network.clone(),
             buffer_ms: self.buffer_ms,
             tempo: self.tempo,
+            grid: self.grid,
             mix: Vec::new(),
             names: (0..TRACKS)
                 .map(|k| slots[k].and(self.names.get(k).cloned().flatten()))
@@ -729,6 +782,15 @@ impl Session {
             .map(|r| self.span(r, sample_rate).1)
             .max()
             .unwrap_or(0)
+    }
+
+    /// A timeline position moved to the nearest bar, when snapping is on.
+    pub fn snapped(&self, frame: u64, sample_rate: u32) -> u64 {
+        if self.grid.snap {
+            self.tempo.nearest_bar(frame, sample_rate)
+        } else {
+            frame
+        }
     }
 
     /// Tracks fed by network input `net` (0-based).
@@ -1377,6 +1439,47 @@ mod tests {
                 .unwrap()
                 .contains("copy_of")
         );
+    }
+
+    #[test]
+    fn bars_follow_the_tempo() {
+        const SR: u32 = 48_000;
+        let t = |bpm, beats_per_bar| TempoSetting { bpm, beats_per_bar };
+        // 120 BPM in 4/4: a beat is 24000 frames, a bar 96000.
+        let four = t(120.0, 4);
+        assert_eq!(four.bar_beat(0, SR), (1, 1));
+        assert_eq!(four.bar_beat(23_999, SR), (1, 1));
+        assert_eq!(four.bar_beat(24_000, SR), (1, 2));
+        assert_eq!(four.bar_beat(96_000 * 16 + 48_000, SR), (17, 3));
+        assert_eq!(four.nearest_bar(47_999, SR), 0);
+        assert_eq!(four.nearest_bar(48_001, SR), 96_000);
+        // Bars between frames: a snapped position is the first beat of its bar and stays.
+        for t in [t(133.333, 3), t(97.31, 7), t(300.0, 1), t(20.0, 16)] {
+            for bar in 0..2000u64 {
+                let start = bar as f64 * t.beats_per_bar as f64 * 60.0 / t.bpm * SR as f64;
+                let at = t.nearest_bar(start as u64 + 100, SR);
+                assert_eq!(at, start.round() as u64);
+                assert_eq!(t.bar_beat(at, SR), (bar + 1, 1));
+                assert_eq!(t.nearest_bar(at, SR), at);
+            }
+        }
+        // Lines thin out: beats, bars, then 2, 4, 8… bars.
+        let steps = [10.0, 9.0, 2.5, 2.0, 1.0, 0.3].map(|px| four.grid_step(px, 10.0));
+        assert_eq!(steps, [1, 4, 4, 8, 16, 64]);
+        assert_eq!(t(120.0, 3).grid_step(2.0, 10.0), 6);
+    }
+
+    #[test]
+    fn snapping_is_a_session_setting() {
+        // Sessions from before the grid show it and do not snap.
+        let mut s: Session = serde_json::from_str("{}").unwrap();
+        assert!(s.grid.show && !s.grid.snap);
+        assert_eq!(s.snapped(90_000, 48_000), 90_000);
+        s.grid.snap = true;
+        assert_eq!(s.snapped(90_000, 48_000), 96_000);
+        let again: Session = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(again.grid, s.grid);
+        assert_eq!(s.cleared().grid, s.grid);
     }
 
     #[test]

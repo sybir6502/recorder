@@ -1046,6 +1046,7 @@ impl Gui<'_> {
     /// Sets the start (`end` false) or the end of the punch-in range at the position.
     fn mark_punch(&mut self, end: bool) {
         let pos = self.control.status.timeline.load(Relaxed);
+        let pos = self.session.snapped(pos, self.view.sample_rate);
         let mut p = self.session.punch;
         if end {
             p.to = pos;
@@ -1103,6 +1104,19 @@ impl Gui<'_> {
             if p.from >= p.to && (p.from > 0 || p.to > 0) {
                 ui.label(RichText::new("koniec musi być po początku").weak());
             }
+            ui.add_space(16.0);
+            let mut grid = self.session.grid;
+            ui.toggle_value(&mut grid.show, "Siatka taktów")
+                .on_hover_text("Takty i ćwierćnuty w tempie sesji; takt 1 zaczyna się w 0:00");
+            ui.toggle_value(&mut grid.snap, "Przyciągaj do taktu")
+                .on_hover_text(
+                    "Przewijanie, zakres wstawki (I, O) i zaznaczanie fragmentu na osi czasu \
+                     trafiają w początek najbliższego taktu",
+                );
+            if grid != self.session.grid {
+                self.session.grid = grid;
+                self.dirty.get_or_insert_with(Instant::now);
+            }
         });
     }
 
@@ -1112,14 +1126,14 @@ impl Gui<'_> {
         let now = self.control.status.timeline.load(Relaxed) as f64 / sr;
         let length = self.session.length(self.view.sample_rate) as f64 / sr;
         let end = (length * 1.1).max(now).max(60.0);
-        ui.horizontal(|ui| {
+        let rail = ui.horizontal(|ui| {
             ui.spacing_mut().slider_width = (ui.available_width() - 160.0).max(200.0);
             let mut v = self.seek.unwrap_or(now);
             let r = ui.add(egui::Slider::new(&mut v, 0.0..=end).show_value(false));
+            let rail = r.rect.shrink2(Vec2::new(r.rect.height() / 2.0, 0.0));
             // The punch-in range under the handle.
             let p = self.session.punch;
             if p.from < p.to {
-                let rail = r.rect.shrink2(Vec2::new(r.rect.height() / 2.0, 0.0));
                 let x = |f: u64| rail.left() + rail.width() * (f as f64 / sr / end) as f32;
                 let band = Rect::from_x_y_ranges(
                     x(p.from)..=x(p.to).min(rail.right()),
@@ -1139,9 +1153,48 @@ impl Gui<'_> {
             }
             if r.drag_stopped() || (r.changed() && !r.dragged()) {
                 self.seek = None;
-                self.control.send(Command::Locate((v * sr) as u64));
+                let to = self.session.snapped((v * sr) as u64, self.view.sample_rate);
+                self.control.send(Command::Locate(to));
             }
+            rail
         });
+        if self.session.grid.show {
+            self.bar_scale(ui, rail.inner.x_range(), end);
+        }
+    }
+
+    /// Bar lines and numbers under the timeline bar, which spans `end` seconds.
+    fn bar_scale(&self, ui: &mut egui::Ui, rail: egui::Rangef, end: f64) {
+        let t = self.session.tempo;
+        let (strip, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 13.0), Sense::hover());
+        let px_per_beat = rail.span() as f64 / end * 60.0 / t.bpm;
+        let bar = t.beats_per_bar as u64;
+        let step = t.grid_step(px_per_beat, 6.0);
+        // Numbers at bars only, and only where a line is.
+        let numbers = t.grid_step(px_per_beat, 36.0).max(bar);
+        let p = ui.painter();
+        for beat in (0..=(end * t.bpm / 60.0) as u64).step_by(step as usize) {
+            let x = rail.min + (beat as f64 * px_per_beat) as f32;
+            let (h, gray) = match beat {
+                b if b % numbers == 0 => (12.0, 150),
+                b if b % bar == 0 => (6.0, 110),
+                _ => (3.0, 75),
+            };
+            p.line_segment(
+                [Pos2::new(x, strip.top()), Pos2::new(x, strip.top() + h)],
+                Stroke::new(1.0, Color32::from_gray(gray)),
+            );
+            if beat % numbers == 0 {
+                p.text(
+                    Pos2::new(x + 3.0, strip.top() + 2.0),
+                    Align2::LEFT_TOP,
+                    beat / bar + 1,
+                    FontId::monospace(10.0),
+                    Color32::GRAY,
+                );
+            }
+        }
     }
 
     fn set_effects(&mut self, effects: Effects) {
@@ -1195,7 +1248,8 @@ impl Gui<'_> {
                 self.toggle_record();
             }
             ui.add_space(12.0);
-            let secs = status.timeline.load(Relaxed) as f64 / self.view.sample_rate as f64;
+            let pos = status.timeline.load(Relaxed);
+            let secs = pos as f64 / self.view.sample_rate as f64;
             let color = if recording {
                 RED
             } else if playing {
@@ -1209,6 +1263,14 @@ impl Gui<'_> {
                     .monospace()
                     .color(color),
             );
+            let (bar, beat) = self.session.tempo.bar_beat(pos, self.view.sample_rate);
+            ui.label(
+                RichText::new(format!("takt {bar:>3}.{beat}"))
+                    .size(16.0)
+                    .monospace()
+                    .color(color),
+            )
+            .on_hover_text("Takt i ćwierćnuta w tempie sesji");
             ui.add_space(12.0);
             ui.vertical(|ui| {
                 if recording {

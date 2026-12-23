@@ -129,7 +129,15 @@ swoje nagrania (także uzbrojone), a wejście na żywo słychać w stopie i na n
 
 Obok zegara: tempo sesji (BPM) i metrum (ćwierćnuty w takcie). Zapisują się w sesji
 i trafiają do muzyków; instrumenty, które to umieją (np. LFO kcompanion), grają w tym
-tempie.
+tempie. Przy zegarze widać też miejsce w taktach („takt 17.3”: takt 17, trzecia
+ćwierćnuta).
+
+**Siatka taktów** (przycisk obok wstawki) rysuje takty i ćwierćnuty w tempie sesji na
+pasku położenia i na osi czasu; takt 1 zaczyna się w 0:00. Im mniejsze powiększenie, tym
+rzadsze kreski: najpierw znikają ćwierćnuty, potem zostaje co 2., 4., 8. takt.
+**Przyciągaj do taktu** (domyślnie wyłączone) przenosi na początek najbliższego taktu
+przewijanie, zakres wstawki (I, O) i zaznaczany na osi fragment; przesuwanie i przycinanie
+bloków działa dalej dowolnie. Oba ustawienia zapisują się w sesji.
 
 ### Wstawka (punch-in)
 

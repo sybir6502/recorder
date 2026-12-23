@@ -122,6 +122,9 @@ nadawcy na zegar recordera (jak zwykłe wejście na żywo).
 - **Widok** (`recorder/src/gui/timeline.rs`): fala ze szczytów co 32 próbki
   (`engine::read_peaks`, czytane w tle), powiększenie do 4 ramek na piksel. Zmiana osi
   w trakcie odtwarzania przeładowuje nagrania i gra dalej od tego samego miejsca.
+- **Siatka taktów**: liczona z tempa sesji (`TempoSetting`: `bar_beat`, `nearest_bar`,
+  `grid_step`), takt 1 w ramce 0, jak w pakiecie Tempo. `grid` w sesji: `show` (domyślnie
+  tak) i `snap` (domyślnie nie; przewijanie, wstawka i zaznaczenie do najbliższego taktu).
 
 ## Projekty
 

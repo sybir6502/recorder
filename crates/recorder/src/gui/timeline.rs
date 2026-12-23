@@ -15,6 +15,11 @@ use crate::session::{Label, PunchRange, Region};
 
 const NAME_W: f32 = 120.0;
 const RULER_H: f32 = 22.0;
+/// Height of the bar numbers under the ruler, and the least space between them and
+/// between grid lines, pixels.
+const BARS_H: f32 = 14.0;
+const NUMBER_PX: f64 = 40.0;
+const LINE_PX: f64 = 14.0;
 /// Row height a click on a track's name multiplies.
 const TALL: f32 = 3.0;
 /// Pixels at a block's edges that trim instead of moving.
@@ -280,8 +285,17 @@ impl Gui<'_> {
         let heights: Vec<f32> = (0..TRACKS)
             .map(|k| self.tl.height * if self.tl.tall[k] { TALL } else { 1.0 })
             .collect();
+        let (tempo, grid) = (self.session.tempo, self.session.grid);
+        let snap = |f: u64| {
+            if grid.snap {
+                tempo.nearest_bar(f, sr)
+            } else {
+                f
+            }
+        };
+        let ruler_h = RULER_H + if grid.show { BARS_H } else { 0.0 };
         let mut tops = Vec::with_capacity(TRACKS);
-        let mut bottom = RULER_H;
+        let mut bottom = ruler_h;
         for h in &heights {
             tops.push(bottom);
             bottom += h;
@@ -306,7 +320,7 @@ impl Gui<'_> {
         let p = self.session.punch;
         if p.from < p.to {
             let band =
-                Rect::from_x_y_ranges(x(p.from)..=x(p.to), rect.top() + RULER_H..=rect.bottom());
+                Rect::from_x_y_ranges(x(p.from)..=x(p.to), rect.top() + ruler_h..=rect.bottom());
             let c = if p.on { RED } else { Color32::GRAY };
             painter.rect_filled(band, 0.0, c.gamma_multiply(0.12));
         }
@@ -448,6 +462,28 @@ impl Gui<'_> {
                 painter.rect_filled(b, 3.0, RED.gamma_multiply(0.5));
             }
         }
+        // The bar grid, over the blocks: beats faint, bars stronger.
+        let px_per_beat = pps * 60.0 / tempo.bpm;
+        let bar = tempo.beats_per_bar as u64;
+        // Every `step`th beat in view.
+        let beats = |step: u64| {
+            let n = |px: f32| ((px - x0) as f64 / px_per_beat / step as f64).max(0.0);
+            (n(clip.left()) as u64..=n(clip.right().min(rect.right())) as u64)
+                .map(move |n| n * step)
+        };
+        let beat_x = |beat: u64| x0 + (beat as f64 * px_per_beat) as f32;
+        if grid.show {
+            for beat in beats(tempo.grid_step(px_per_beat, LINE_PX)) {
+                let strength = if beat % bar == 0 { 0.25 } else { 0.09 };
+                painter.line_segment(
+                    [
+                        Pos2::new(beat_x(beat), rect.top() + ruler_h),
+                        Pos2::new(beat_x(beat), rect.bottom()),
+                    ],
+                    Stroke::new(1.0, Color32::WHITE.gamma_multiply(strength)),
+                );
+            }
+        }
         // The selected range.
         if let Some(g) = self.tl.range {
             let band = Rect::from_x_y_ranges(
@@ -542,7 +578,7 @@ impl Gui<'_> {
         }
         // Ruler and track names stay in view while scrolling.
         let top = rect.top().max(clip.top());
-        let ruler = Rect::from_x_y_ranges(rect.x_range(), top..=top + RULER_H);
+        let ruler = Rect::from_x_y_ranges(rect.x_range(), top..=top + ruler_h);
         painter.rect_filled(ruler, 0.0, Color32::from_gray(24));
         let step = tick_step(pps);
         let first = (((clip.left() - x0) as f64 / pps) / step).floor().max(0.0) as u64;
@@ -569,6 +605,26 @@ impl Gui<'_> {
                 egui::FontId::monospace(11.0),
                 Color32::GRAY,
             );
+        }
+        if grid.show {
+            for beat in beats(tempo.grid_step(px_per_beat, NUMBER_PX)) {
+                let (bx, y) = (beat_x(beat), top + RULER_H);
+                painter.line_segment(
+                    [Pos2::new(bx, y), Pos2::new(bx, y + BARS_H)],
+                    Stroke::new(1.0, Color32::GRAY),
+                );
+                let (text, color) = match (beat / bar + 1, beat % bar + 1) {
+                    (n, 1) => (n.to_string(), Color32::LIGHT_GRAY),
+                    (n, b) => (format!("{n}.{b}"), Color32::GRAY),
+                };
+                painter.text(
+                    Pos2::new(bx + 3.0, y + 1.0),
+                    egui::Align2::LEFT_TOP,
+                    text,
+                    egui::FontId::monospace(10.0),
+                    color,
+                );
+            }
         }
         let left = rect.left().max(clip.left());
         for k in 0..TRACKS {
@@ -624,7 +680,7 @@ impl Gui<'_> {
         {
             let k1 =
                 row_at(pos.y.clamp(row(0).top(), row(TRACKS - 1).bottom() - 1.0)).unwrap_or(k0);
-            let f1 = to_frames(pos.x);
+            let (f0, f1) = (snap(f0), snap(to_frames(pos.x)));
             self.tl.range = Some(Range {
                 rows: (k0.min(k1), k0.max(k1)),
                 from: f0.min(f1),
@@ -646,7 +702,7 @@ impl Gui<'_> {
             self.tl.sel = None;
             self.tl.range = None;
             if pos.x > left + NAME_W {
-                self.control.send(Command::Locate(to_frames(pos.x)));
+                self.control.send(Command::Locate(snap(to_frames(pos.x))));
             }
         }
         if bg.secondary_clicked()
